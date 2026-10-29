@@ -1,0 +1,124 @@
+"""Unit tests for agent-provenance."""
+
+from __future__ import annotations
+
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from agent_provenance.attestation import (
+    AgentIdentity,
+    CommitAttestation,
+    build_in_toto_statement,
+    extract_trailers,
+    verify_attestation_signature,
+)
+from agent_provenance.cli import main
+from agent_provenance.signer import ProvenanceSigner
+
+
+class TestAgentIdentity(unittest.TestCase):
+    def test_from_env_defaults(self):
+        with patch.dict(os.environ, {}, clear=True):
+            identity = AgentIdentity.from_env()
+            self.assertEqual(identity.agent_id, "unknown-agent")
+            self.assertEqual(identity.runtime, "cli")
+            self.assertEqual(identity.tier, "standard")
+
+    def test_from_env_configured(self):
+        env = {
+            "COMMIT_AGENT": "agy",
+            "AGENT_RUNTIME": "antigravity",
+            "AGENT_MODEL": "claude-3-7-sonnet",
+            "AGENT_TIER": "pro",
+            "AGENT_SESSION_ID": "sess-12345",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            identity = AgentIdentity.from_env()
+            self.assertEqual(identity.agent_id, "agy")
+            self.assertEqual(identity.runtime, "antigravity")
+            self.assertEqual(identity.model_name, "claude-3-7-sonnet")
+            self.assertEqual(identity.tier, "pro")
+            self.assertEqual(identity.session_id, "sess-12345")
+
+
+class TestCommitAttestation(unittest.TestCase):
+    def setUp(self):
+        self.agent = AgentIdentity(
+            agent_id="test-agent",
+            runtime="cli",
+            model_name="gemini-2.5-pro",
+            tier="frontier",
+            session_id="session-xyz",
+        )
+        self.attestation = CommitAttestation(
+            commit_sha="abcdef1234567890",
+            repo="hummbl-dev/agent-provenance",
+            author="hummbl-dev",
+            agent=self.agent,
+            timestamp=1730000000.0,
+            files_modified=[{"path": "README.md", "sha256": "hash1"}],
+            prompt_context_hash="prompt-hash-123",
+        )
+
+    def test_payload_digest_deterministic(self):
+        d1 = self.attestation.payload_digest()
+        d2 = self.attestation.payload_digest()
+        self.assertEqual(d1, d2)
+        self.assertEqual(len(d1), 64)
+
+    def test_to_trailers_and_extraction(self):
+        self.attestation.signature = "sim-sig:abcd1234efgh5678"
+        trailers_text = self.attestation.to_trailers()
+        self.assertIn("Agent-Identity: test-agent", trailers_text)
+        self.assertIn("Agent-Runtime: cli", trailers_text)
+        self.assertIn("Attestation-Digest: ", trailers_text)
+        self.assertIn("Attestation-Signature: sim-sig:abcd1234efgh5678", trailers_text)
+
+        parsed = extract_trailers(f"feat: some commit\n\n{trailers_text}")
+        self.assertEqual(parsed.get("Agent-Identity"), "test-agent")
+        self.assertEqual(parsed.get("Attestation-Signature"), "sim-sig:abcd1234efgh5678")
+
+    def test_build_in_toto_statement(self):
+        stmt = build_in_toto_statement(self.attestation)
+        self.assertEqual(stmt["_type"], "https://in-toto.io/Statement/v1")
+        self.assertEqual(stmt["predicateType"], "https://slsa.dev/provenance/v1")
+        self.assertEqual(stmt["subject"][0]["name"], "hummbl-dev/agent-provenance")
+        self.assertEqual(stmt["subject"][0]["digest"]["sha1"], "abcdef1234567890")
+        self.assertIn("buildDefinition", stmt["predicate"])
+        self.assertEqual(stmt["predicate"]["runDetails"]["builder"]["id"], "https://hummbl.io/agents/test-agent")
+
+    def test_signature_verification(self):
+        digest = self.attestation.payload_digest()
+        signer = ProvenanceSigner()
+        sig = signer.sign_digest(digest)
+        self.assertTrue(verify_attestation_signature(digest, sig))
+        self.assertFalse(verify_attestation_signature(digest, "sim-sig:wronghash123456"))
+        self.assertFalse(verify_attestation_signature(digest, ""))
+
+
+class TestSignerAndCLI(unittest.TestCase):
+    def test_sign_commit_message(self):
+        signer = ProvenanceSigner()
+        msg = "feat(core): add feature"
+        signed = signer.sign_commit_message(msg)
+        self.assertTrue(signed.startswith("feat(core): add feature\n\n"))
+        self.assertIn("Agent-Identity:", signed)
+        self.assertIn("Attestation-Digest:", signed)
+
+    def test_cli_sign_file(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            msg_path = Path(tmpdir) / "COMMIT_EDITMSG"
+            msg_path.write_text("fix: fix a critical bug\n", encoding="utf-8")
+            code = main(["sign", str(msg_path)])
+            self.assertEqual(code, 0)
+
+            content = msg_path.read_text(encoding="utf-8")
+            self.assertIn("Agent-Identity:", content)
+            self.assertIn("Attestation-Digest:", content)
+
+
+if __name__ == "__main__":
+    unittest.main()
