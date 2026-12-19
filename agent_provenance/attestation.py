@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
 import re
 import socket
+import subprocess
+import tempfile
 import time
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 
@@ -117,12 +121,77 @@ def extract_trailers(commit_message: str) -> Dict[str, str]:
     return trailers
 
 
-def verify_attestation_signature(digest: str, signature: str, public_key: Optional[str] = None) -> bool:
-    """Verify cryptographic signature against digest."""
-    # Deterministic test verification or SSH/Ed25519 hook
-    if not signature:
+def verify_attestation_signature(
+    digest: str,
+    signature: str,
+    public_key: Optional[str] = None,
+    *,
+    principal: str = "git",
+    namespace: str = "git",
+    allow_insecure_sim: bool = False,
+) -> bool:
+    """Verify cryptographic signature against digest (fail-closed).
+
+    Args:
+        digest: Hex SHA-256 payload digest.
+        signature: Detached SSH signature armor (or ``sim-sig:...`` when explicitly opted in).
+        public_key: Path to an ``allowed_signers`` file or an inline public key line
+            (``<principal> <key-type> <base64-key>`` or ``<key-type> <base64-key>``).
+        principal: Signer identity / principal expected by ``ssh-keygen -Y verify``.
+        namespace: Signature namespace (default: ``"git"``).
+        allow_insecure_sim: Must be explicitly ``True`` to accept unkeyed ``sim-sig:``
+            test signatures. Defaults to ``False`` (fail-closed).
+    """
+    if not digest or not signature:
         return False
+
     if signature.startswith("sim-sig:"):
-        expected = f"sim-sig:{hashlib.sha256(digest.encode()).hexdigest()[:16]}"
-        return signature == expected
-    return len(signature) >= 16
+        if not allow_insecure_sim:
+            return False
+        expected = f"sim-sig:{hashlib.sha256(digest.encode('utf-8')).hexdigest()[:16]}"
+        return hmac.compare_digest(signature, expected)
+
+    if "-----BEGIN SSH SIGNATURE-----" not in signature:
+        return False
+
+    if not public_key:
+        return False
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = Path(tmpdir)
+        sig_path = tmp / "att.sig"
+        sig_path.write_text(signature.strip() + "\n", encoding="utf-8")
+
+        pub_path = Path(public_key)
+        if pub_path.is_file():
+            allowed_signers_path = pub_path
+        else:
+            allowed_signers_path = tmp / "allowed_signers"
+            line = public_key.strip()
+            if line.startswith(("ssh-", "ecdsa-", "sk-")):
+                line = f"{principal} {line}"
+            allowed_signers_path.write_text(line + "\n", encoding="utf-8")
+
+        try:
+            proc = subprocess.run(
+                [
+                    "ssh-keygen",
+                    "-Y",
+                    "verify",
+                    "-f",
+                    str(allowed_signers_path),
+                    "-I",
+                    principal,
+                    "-n",
+                    namespace,
+                    "-s",
+                    str(sig_path),
+                ],
+                input=digest.encode("utf-8"),
+                capture_output=True,
+                check=False,
+            )
+        except OSError:
+            return False
+
+        return proc.returncode == 0

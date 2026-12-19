@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -16,7 +18,7 @@ from agent_provenance.attestation import (
     verify_attestation_signature,
 )
 from agent_provenance.cli import main
-from agent_provenance.signer import ProvenanceSigner
+from agent_provenance.signer import ProvenanceSigner, SigningError
 
 
 class TestAgentIdentity(unittest.TestCase):
@@ -90,29 +92,80 @@ class TestCommitAttestation(unittest.TestCase):
         self.assertIn("buildDefinition", stmt["predicate"])
         self.assertEqual(stmt["predicate"]["runDetails"]["builder"]["id"], "https://hummbl.io/agents/test-agent")
 
-    def test_signature_verification(self):
+    def test_signature_verification_fail_closed_defaults(self):
         digest = self.attestation.payload_digest()
-        signer = ProvenanceSigner()
-        sig = signer.sign_digest(digest)
-        self.assertTrue(verify_attestation_signature(digest, sig))
-        self.assertFalse(verify_attestation_signature(digest, "sim-sig:wronghash123456"))
+        # Rejects arbitrary strings >= 16 chars (previously accepted by len >= 16 bug)
+        self.assertFalse(verify_attestation_signature(digest, "a" * 32))
+        self.assertFalse(verify_attestation_signature(digest, "forged-signature-payload"))
         self.assertFalse(verify_attestation_signature(digest, ""))
+
+        # Unkeyed sim-sig is rejected by default
+        sim_signer = ProvenanceSigner(allow_insecure_sim=True)
+        sim_sig = sim_signer.sign_digest(digest)
+        self.assertFalse(verify_attestation_signature(digest, sim_sig))
+
+        # Only accepted when explicitly opted in AND digest matches
+        self.assertTrue(verify_attestation_signature(digest, sim_sig, allow_insecure_sim=True))
+        self.assertFalse(
+            verify_attestation_signature(digest, "sim-sig:wronghash123456", allow_insecure_sim=True)
+        )
+
+    @unittest.skipUnless(shutil.which("ssh-keygen"), "ssh-keygen not installed")
+    def test_ssh_ed25519_sign_and_verify_roundtrip(self):
+        digest = self.attestation.payload_digest()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            key_path = Path(tmpdir) / "id_ed25519"
+            gen = subprocess.run(
+                ["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(key_path), "-q"],
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(gen.returncode, 0, gen.stderr.decode("utf-8", errors="replace"))
+            pub_key = (Path(tmpdir) / "id_ed25519.pub").read_text(encoding="utf-8").strip()
+
+            signer = ProvenanceSigner(key_path=key_path)
+            sig = signer.sign_digest(digest)
+            self.assertIn("-----BEGIN SSH SIGNATURE-----", sig)
+
+            # Fails closed without public_key
+            self.assertFalse(verify_attestation_signature(digest, sig))
+            # Verifies with matching public_key
+            self.assertTrue(verify_attestation_signature(digest, sig, public_key=pub_key))
+            # Rejects tampered digest
+            self.assertFalse(verify_attestation_signature(digest[:-1] + "0", sig, public_key=pub_key))
 
 
 class TestSignerAndCLI(unittest.TestCase):
-    def test_sign_commit_message(self):
+    def test_signer_fails_closed_without_key(self):
         signer = ProvenanceSigner()
+        with self.assertRaises(SigningError):
+            signer.sign_digest("deadbeef")
+
+    def test_signer_fails_closed_with_missing_key_path(self):
+        signer = ProvenanceSigner(key_path="/nonexistent/path/id_ed25519")
+        with self.assertRaises(SigningError):
+            signer.sign_digest("deadbeef")
+
+    def test_sign_commit_message_explicit_sim(self):
+        signer = ProvenanceSigner(allow_insecure_sim=True)
         msg = "feat(core): add feature"
         signed = signer.sign_commit_message(msg)
         self.assertTrue(signed.startswith("feat(core): add feature\n\n"))
         self.assertIn("Agent-Identity:", signed)
         self.assertIn("Attestation-Digest:", signed)
 
-    def test_cli_sign_file(self):
+    def test_cli_sign_fails_closed_without_key(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             msg_path = Path(tmpdir) / "COMMIT_EDITMSG"
             msg_path.write_text("fix: fix a critical bug\n", encoding="utf-8")
             code = main(["sign", str(msg_path)])
+            self.assertEqual(code, 1)
+
+    def test_cli_sign_file_explicit_sim(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            msg_path = Path(tmpdir) / "COMMIT_EDITMSG"
+            msg_path.write_text("fix: fix a critical bug\n", encoding="utf-8")
+            code = main(["sign", "--allow-insecure-sim", str(msg_path)])
             self.assertEqual(code, 0)
 
             content = msg_path.read_text(encoding="utf-8")

@@ -5,6 +5,8 @@ __all__ = [
     "__version__",
     "AgentIdentity",
     "CommitAttestation",
+    "ProvenanceSigner",
+    "SigningError",
     "build_in_toto_statement",
     "verify_attestation_signature",
     "extract_trailers",
@@ -17,3 +19,4 @@ from agent_provenance.attestation import (
     extract_trailers,
     verify_attestation_signature,
 )
+from agent_provenance.signer import ProvenanceSigner, SigningError
