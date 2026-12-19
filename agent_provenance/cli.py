@@ -16,7 +16,7 @@ from agent_provenance.attestation import (
     extract_trailers,
     verify_attestation_signature,
 )
-from agent_provenance.signer import ProvenanceSigner
+from agent_provenance.signer import ProvenanceSigner, SigningError
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -31,11 +31,23 @@ def main(argv: list[str] | None = None) -> int:
     # Subcommand: sign
     sign_p = subparsers.add_parser("sign", help="Sign commit message file with agent trailers")
     sign_p.add_argument("message_file", help="Path to commit message file (e.g. .git/COMMIT_EDITMSG)")
-    sign_p.add_argument("--key", help="Optional path to private signing key")
+    sign_p.add_argument("--key", help="Path to private SSH signing key")
+    sign_p.add_argument(
+        "--allow-insecure-sim",
+        action="store_true",
+        help="Allow unkeyed sim-sig fallback (non-production testing only)",
+    )
 
     # Subcommand: verify
     verify_p = subparsers.add_parser("verify", help="Verify provenance trailers on a git commit")
     verify_p.add_argument("-c", "--commit", default="HEAD", help="Commit ref to inspect (default: HEAD)")
+    verify_p.add_argument("--allowed-signers", help="Path to allowed_signers file or public key")
+    verify_p.add_argument("--principal", default="git", help="Expected signer principal (default: git)")
+    verify_p.add_argument(
+        "--allow-insecure-sim",
+        action="store_true",
+        help="Allow unkeyed sim-sig verification (non-production testing only)",
+    )
 
     # Subcommand: export
     export_p = subparsers.add_parser("export", help="Export in-toto v1.0 Statement for a commit")
@@ -50,8 +62,12 @@ def main(argv: list[str] | None = None) -> int:
             return 1
 
         raw_msg = msg_path.read_text(encoding="utf-8")
-        signer = ProvenanceSigner(key_path=args.key)
-        signed_msg = signer.sign_commit_message(raw_msg)
+        signer = ProvenanceSigner(key_path=args.key, allow_insecure_sim=args.allow_insecure_sim)
+        try:
+            signed_msg = signer.sign_commit_message(raw_msg)
+        except SigningError as exc:
+            print(f"Error signing commit message: {exc}", file=sys.stderr)
+            return 1
         msg_path.write_text(signed_msg, encoding="utf-8")
         print("[+] Agent provenance trailers appended.")
         return 0
@@ -74,7 +90,13 @@ def main(argv: list[str] | None = None) -> int:
 
         digest = trailers.get("Attestation-Digest", "")
         sig = trailers.get("Attestation-Signature", "")
-        if not verify_attestation_signature(digest, sig):
+        if not verify_attestation_signature(
+            digest,
+            sig,
+            public_key=args.allowed_signers,
+            principal=args.principal,
+            allow_insecure_sim=args.allow_insecure_sim,
+        ):
             print(f"[-] Invalid attestation signature on commit {args.commit}", file=sys.stderr)
             return 3
 
@@ -87,7 +109,7 @@ def main(argv: list[str] | None = None) -> int:
 
     elif args.command == "export":
         proc = subprocess.run(
-            ["git", "log", "-1", "--format=%H%x09%an%x09%B", args.commit],
+            ["git", "log", "-1", "--format=%H%x09%an%x09%ct%x09%B", args.commit],
             capture_output=True,
             text=True,
         )
@@ -95,10 +117,11 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Error: {proc.stderr}", file=sys.stderr)
             return 1
 
-        parts = proc.stdout.split("\t", 2)
+        parts = proc.stdout.split("\t", 3)
         commit_sha = parts[0]
         author = parts[1] if len(parts) > 1 else "unknown"
-        msg = parts[2] if len(parts) > 2 else ""
+        commit_ts = float(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0.0
+        msg = parts[3] if len(parts) > 3 else ""
 
         trailers = extract_trailers(msg)
         agent = AgentIdentity(
@@ -111,7 +134,7 @@ def main(argv: list[str] | None = None) -> int:
             repo="current-repo",
             author=author,
             agent=agent,
-            timestamp=1730198400.0,
+            timestamp=commit_ts,
             signature=trailers.get("Attestation-Signature", ""),
         )
         statement = build_in_toto_statement(att)
