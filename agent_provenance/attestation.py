@@ -1,4 +1,4 @@
-"""In-toto v1.0 and SLSA Build Level 3 provenance attestation generator."""
+"""Agent metadata, Git trailers and in-toto statements."""
 
 from __future__ import annotations
 
@@ -77,7 +77,7 @@ class CommitAttestation:
 
 
 def build_in_toto_statement(attestation: CommitAttestation) -> Dict[str, Any]:
-    """Generate in-toto v1.0 Statement with SLSA Build Level 3 predicate."""
+    """Generate an in-toto statement using the SLSA provenance v1 predicate type."""
     digest = attestation.payload_digest()
     return {
         "_type": "https://in-toto.io/Statement/v1",

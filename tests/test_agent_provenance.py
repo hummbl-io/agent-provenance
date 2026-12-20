@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import os
 import shutil
 import subprocess
@@ -173,10 +174,12 @@ class TestSignerAndCLI(unittest.TestCase):
 
             # Supply the commit message without creating a Git commit. OpenSSH
             # still signs and verifies through the real subprocess module.
-            with patch("agent_provenance.cli.subprocess") as git:
+            with patch("agent_provenance.cli.subprocess") as git, patch("sys.stdout", new_callable=io.StringIO) as output:
                 git.run.return_value = subprocess.CompletedProcess(["git", "log"], 0, stdout=signed)
                 result = main(["verify", "--allowed-signers", str(allowed), "--principal", "example"])
             self.assertEqual(result, 0)
+            self.assertIn("SSH signature verified for the recorded digest", output.getvalue())
+            self.assertIn("Reported agent metadata", output.getvalue())
 
     def test_signer_fails_closed_without_key(self):
         signer = ProvenanceSigner()
