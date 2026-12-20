@@ -91,8 +91,27 @@ class TestCommitAttestation(unittest.TestCase):
         self.assertEqual(trailers["Attestation-Signature"], signature)
         self.assertEqual(trailers["Agent-Model"], "sample")
 
+    def test_only_final_trailer_paragraph_supplies_metadata(self):
+        example = "test: explain a record\n\nAgent-Identity: example\nAttestation-Digest: example"
+        self.assertEqual(extract_trailers(example + "\n\nEnd of example.\n"), {})
+        self.assertEqual(extract_trailers(example + "\nEnd of example.\n"), {})
+        message = example + "\n \n\nAgent-Identity: actual\nSigned-off-by: contributor\n\n"
+        self.assertEqual(extract_trailers(message), {"Agent-Identity": "actual"})
+
+    def test_label_text_and_nonempty_values_are_preserved(self):
+        label = "first\u2028second"
+        message = (
+            f"Agent-Model: {label}\nAgent-Identity: example\nAgent-Identity: \t\n"
+            "Attestation-Signature: present\nAttestation-Signature:\n"
+        )
+        trailers = extract_trailers(message)
+        self.assertEqual(trailers["Agent-Model"], label)
+        self.assertEqual(trailers["Agent-Identity"], "example")
+        self.assertEqual(trailers["Attestation-Signature"], "present")
+
     def test_incomplete_block_stops_at_next_trailer(self):
         trailers = extract_trailers(
+            "Attestation-Signature: earlier\n"
             "Attestation-Signature: -----BEGIN SSH SIGNATURE-----\n YWJj\nAgent-Model: sample\n"
         )
         self.assertFalse(trailers.get("Attestation-Signature"))
@@ -166,7 +185,7 @@ class TestSignerAndCLI(unittest.TestCase):
             self.assertEqual(main(["sign", "--key", str(key), str(message)]), 0)
             signed = message.read_text(encoding="utf-8")
             parsed = subprocess.run(
-                ["git", "interpret-trailers", "--only-trailers", "--only-input"],
+                ["git", "-c", "trailer.separators=:", "interpret-trailers", "--only-trailers", "--only-input"],
                 input=signed, text=True, capture_output=True, check=True,
             )
             self.assertIn("Attestation-Signature:", parsed.stdout)

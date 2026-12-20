@@ -118,31 +118,43 @@ _SSH_BEGIN = "-----BEGIN SSH SIGNATURE-----"
 _SSH_END = "-----END SSH SIGNATURE-----"
 
 
-def _read_ssh_block(lines: list[str], start: int) -> str:
+def _read_ssh_block(lines: list[str], start: int) -> tuple[str, int]:
     """Restore OpenSSH armor from folded trailers or older unindented messages."""
     block = [_SSH_BEGIN]
     for index in range(start, len(lines)):
         line = lines[index].strip(" \t")
         if line == _SSH_END:
-            return "\n".join([*block, line]) if len(block) > 1 else ""
+            signature = "\n".join([*block, line]) if len(block) > 1 else ""
+            return signature, index + 1
         if not re.fullmatch(r"[A-Za-z0-9+/=]+", line):
-            break
+            return "", index
         block.append(line)
-    return ""
+    return "", len(lines)
 
 
 def extract_trailers(commit_message: str) -> Dict[str, str]:
-    """Extract agent trailers from commit message body."""
+    """Read a terminal trailer paragraph or a standalone trailer block."""
+    # Git delimits lines with LF. Preserve Unicode separators inside labels.
+    text = commit_message.replace("\r\n", "\n").rstrip(" \t\n")
+    lines = re.split(r"\n(?:[ \t]*\n)+", text)[-1].split("\n")
     trailers: Dict[str, str] = {}
-    pattern = re.compile(r"(Agent-[A-Za-z]+|Attestation-[A-Za-z]+):(.*)")
-    lines = commit_message.splitlines()
-    for index, line in enumerate(lines):
+    pattern = re.compile(r"([A-Za-z0-9-]+)[ \t]*:(.*)")
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        index += 1
+        if index > 1 and line.startswith((" ", "\t")):
+            continue  # Continuation of another trailer.
         match = pattern.fullmatch(line)
-        if match:
-            name, value = match[1], match[2].strip()
-            if name == "Attestation-Signature" and value == _SSH_BEGIN:
-                value = _read_ssh_block(lines, index + 1)
-            trailers[name] = value
+        if not match:
+            return {}  # Prose disqualifies the paragraph.
+        name, value = match[1], match[2].strip(" \t")
+        if not value or not re.fullmatch(r"(Agent|Attestation)-[A-Za-z]+", name):
+            continue
+        if name == "Attestation-Signature" and value == _SSH_BEGIN:
+            # A malformed block must invalidate any earlier signature.
+            value, index = _read_ssh_block(lines, index)
+        trailers[name] = value
     return trailers
 
 

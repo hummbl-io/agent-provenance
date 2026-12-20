@@ -73,9 +73,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     elif args.command == "verify":
-        # Extract commit message using git log
+        # Request only the body so a subject cannot be read as a trailer.
         proc = subprocess.run(
-            ["git", "log", "-1", "--format=%B", args.commit],
+            ["git", "log", "-1", "--format=%b", args.commit],
             capture_output=True,
             text=True,
         )
@@ -113,7 +113,7 @@ def main(argv: list[str] | None = None) -> int:
 
     elif args.command == "export":
         proc = subprocess.run(
-            ["git", "log", "-1", "--format=%H%x09%an%x09%ct%x09%B", args.commit],
+            ["git", "log", "-1", "--format=%H%x09%an%x09%ct%x09%b", args.commit],
             capture_output=True,
             text=True,
         )

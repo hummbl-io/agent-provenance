@@ -19,6 +19,10 @@ Treat the displayed agent fields as reported metadata. Verification does
 not reconstruct the digest from the commit contents or authenticate the
 Git commit itself. Use Git's own commit signing and verification separately.
 
+Keep the colon-separated trailers together in the final paragraph of the
+commit body, separated from prose by a blank line. The reader accepts both
+Git continuation lines and older unindented OpenSSH signature blocks.
+
 Export uses the [SLSA provenance v1 predicate type](https://slsa.dev/spec/v1.2/build-provenance).
 A build-level claim requires separate evidence about how the artifact was
 built, including the [build platform requirements](https://slsa.dev/spec/v1.2/build-requirements).
