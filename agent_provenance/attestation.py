@@ -70,7 +70,9 @@ class CommitAttestation:
             f"Attestation-Digest: {self.payload_digest()}",
         ]
         if self.signature:
-            lines.append(f"Attestation-Signature: {self.signature}")
+            # Git requires whitespace at the start of each continuation line.
+            folded = "\n ".join(self.signature.splitlines())
+            lines.append(f"Attestation-Signature: {folded}")
         return "\n".join(lines)
 
 
@@ -112,12 +114,35 @@ def build_in_toto_statement(attestation: CommitAttestation) -> Dict[str, Any]:
     }
 
 
+_SSH_BEGIN = "-----BEGIN SSH SIGNATURE-----"
+_SSH_END = "-----END SSH SIGNATURE-----"
+
+
+def _read_ssh_block(lines: list[str], start: int) -> str:
+    """Restore OpenSSH armor from folded trailers or older unindented messages."""
+    block = [_SSH_BEGIN]
+    for index in range(start, len(lines)):
+        line = lines[index].strip(" \t")
+        if line == _SSH_END:
+            return "\n".join([*block, line]) if len(block) > 1 else ""
+        if not re.fullmatch(r"[A-Za-z0-9+/=]+", line):
+            break
+        block.append(line)
+    return ""
+
+
 def extract_trailers(commit_message: str) -> Dict[str, str]:
     """Extract agent trailers from commit message body."""
     trailers: Dict[str, str] = {}
-    pattern = re.compile(r"^(Agent-[A-Za-z]+|Attestation-[A-Za-z]+):\s*(.+)$", re.MULTILINE)
-    for match in pattern.finditer(commit_message):
-        trailers[match.group(1)] = match.group(2).strip()
+    pattern = re.compile(r"(Agent-[A-Za-z]+|Attestation-[A-Za-z]+):(.*)")
+    lines = commit_message.splitlines()
+    for index, line in enumerate(lines):
+        match = pattern.fullmatch(line)
+        if match:
+            name, value = match[1], match[2].strip()
+            if name == "Attestation-Signature" and value == _SSH_BEGIN:
+                value = _read_ssh_block(lines, index + 1)
+            trailers[name] = value
     return trailers
 
 
