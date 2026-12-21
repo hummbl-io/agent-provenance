@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "agent-provenance"
 version = "0.1.0"
-description = "SLSA-compliant provenance attestation generator and git commit trailer signer for autonomous AI agents."
+description = "Sign agent provenance digests in Git trailers and export in-toto statements."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "Apache-2.0" }

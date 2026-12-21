@@ -1,64 +1,91 @@
 # agent-provenance
 
-[![CI](https://github.com/hummbl-dev/agent-provenance/actions/workflows/ci.yml/badge.svg)](https://github.com/hummbl-dev/agent-provenance/actions/workflows/ci.yml)
+[![CI](https://github.com/hummbl-io/agent-provenance/actions/workflows/ci.yml/badge.svg)](https://github.com/hummbl-io/agent-provenance/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
-[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-> SLSA-compliant provenance attestation generator and git commit trailer signer for autonomous AI agents.
+Record agent metadata in Git commit trailers, sign a provenance digest with
+OpenSSH, and export an in-toto statement.
 
-## Overview
+## What the commands establish
 
-When autonomous agents contribute code to git repositories, organizations require cryptographically signed provenance tracking which agent, model tier, runtime environment, and prompt session produced every commit.
+| Command | Result |
+| --- | --- |
+| `sign` | Updates a commit message file with agent fields, a digest and an SSH signature over that digest. |
+| `verify` | Checks the signature over the digest recorded in the message using the supplied signer policy and principal. |
+| `export` | Produces unsigned JSON from commit metadata. It can run independently of verification. |
 
-`agent-provenance` provides:
-- **Git Commit Trailers**: Automated appending and verification of `Agent-Identity`, `Agent-Runtime`, `Agent-Model`, `Attestation-Digest`, and `Attestation-Signature` trailers.
-- **In-toto v1.0 & SLSA v1.0 Statements**: Export machine-readable SLSA Build Level 3 provenance statements for software supply chain security.
-- **Zero Third-Party Dependencies**: Pure Python 3.11+ standard library. Compatible with native SSH / Ed25519 commit signing.
+Treat the displayed agent fields as reported metadata. Verification does
+not reconstruct the digest from the commit contents or authenticate the
+Git commit itself. Use Git's own commit signing and verification separately.
 
-## Installation
+Keep the colon-separated trailers together in the final paragraph of the
+commit body, separated from prose by a blank line. The reader accepts both
+Git continuation lines and older unindented OpenSSH signature blocks.
 
-```bash
-pip install agent-provenance
-```
+Export uses the [SLSA provenance v1 predicate type](https://slsa.dev/spec/v1.2/build-provenance).
+A build-level claim requires separate evidence about how the artifact was
+built, including the [build platform requirements](https://slsa.dev/spec/v1.2/build-requirements).
+Review the JSON before sharing it. It includes the exporting host's name and
+uses `current-repo` as a placeholder subject name.
 
-Or install from source:
+## Install from source
 
-```bash
-git clone https://github.com/hummbl-dev/agent-provenance.git
+Use Python 3.11 or newer in a virtual environment. The package uses the
+Python standard library. The CLI also needs Git and an OpenSSH installation
+with [`ssh-keygen -Y sign` and `-Y verify`](https://man.openbsd.org/ssh-keygen.1).
+
+```sh
+git clone https://github.com/hummbl-io/agent-provenance.git
 cd agent-provenance
-pip install .
+python -m pip install .
+agent-provenance --version
 ```
 
-## Quick Start
+## Sign a message and verify the resulting commit
 
-### 1. Configure Agent Environment
-Set your agent environment variables (automatically set by agent harnesses):
-```bash
-export COMMIT_AGENT="agy"
-export AGENT_RUNTIME="antigravity"
-export AGENT_MODEL="claude-3-7-sonnet"
-export AGENT_TIER="pro"
+Set the non-secret labels you intend to publish. These values are examples.
+
+```sh
+export COMMIT_AGENT="example-agent"
+export AGENT_RUNTIME="cli"
+export AGENT_MODEL="example-model"
 ```
 
-### 2. Sign Commit in Git Hook
-Add to `.git/hooks/commit-msg`:
-```bash
+For a Git `commit-msg` hook, set `PROVENANCE_KEY_PATH` to the path of an
+approved SSH signing key outside the checkout. The variable is used by
+the hook below. Integrate the command with any existing hook and preserve
+its checks. Keep the CLI on the hook's PATH.
+
+```sh
 #!/bin/sh
-python -m agent_provenance.cli sign "$1"
+: "${PROVENANCE_KEY_PATH:?Set the path to your SSH signing key}"
+agent-provenance sign --key "$PROVENANCE_KEY_PATH" "$1" || exit 1
 ```
 
-### 3. Verify Commit Provenance
-Verify the trailers and attestation on any commit:
-```bash
-agent-provenance verify -c HEAD
+After the commit, verify it against a trusted
+[OpenSSH allowed signers file](https://man.openbsd.org/ssh-keygen.1#ALLOWED_SIGNERS).
+Set `PROVENANCE_SIGNERS_PATH` to its path and replace `example-agent` with
+the principal authorized by that file. The signer policy is separate from
+the displayed agent name.
+
+```sh
+agent-provenance verify -c HEAD --allowed-signers "$PROVENANCE_SIGNERS_PATH" --principal example-agent
 ```
 
-### 4. Export SLSA In-Toto Statement
-Generate the canonical in-toto v1.0 Statement with SLSA Build Level 3 predicate:
-```bash
-agent-provenance export -c HEAD > provenance.json
+Export to standard output for local inspection.
+
+```sh
+agent-provenance export -c HEAD
 ```
+
+## Report a security concern
+
+Use [private reporting](https://github.com/hummbl-io/agent-provenance/security/advisories/new)
+or the [HUMMBL security contact](https://github.com/hummbl-io/.github/blob/main/SECURITY.md).
+Send synthetic examples and omit private keys, internal hostnames and real
+commit messages.
 
 ## License
 
-Apache-2.0
+[Apache-2.0](LICENSE)

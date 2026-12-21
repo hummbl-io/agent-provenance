@@ -1,4 +1,4 @@
-"""agent-provenance: SLSA-compliant provenance attestation and git commit signer for AI agents."""
+"""Sign agent provenance digests in Git trailers and export in-toto statements."""
 
 __version__ = "0.1.0"
 __all__ = [

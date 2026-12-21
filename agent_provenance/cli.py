@@ -22,7 +22,7 @@ from agent_provenance.signer import ProvenanceSigner, SigningError
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="agent-provenance",
-        description="SLSA-compliant provenance attestation generator and git commit trailer signer for AI agents.",
+        description="Sign agent provenance digests in Git trailers and export in-toto statements.",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
 
@@ -39,9 +39,9 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     # Subcommand: verify
-    verify_p = subparsers.add_parser("verify", help="Verify provenance trailers on a git commit")
+    verify_p = subparsers.add_parser("verify", help="Check the signature over the recorded digest")
     verify_p.add_argument("-c", "--commit", default="HEAD", help="Commit ref to inspect (default: HEAD)")
-    verify_p.add_argument("--allowed-signers", help="Path to allowed_signers file or public key")
+    verify_p.add_argument("--allowed-signers", help="Path to an OpenSSH allowed_signers file or inline public key")
     verify_p.add_argument("--principal", default="git", help="Expected signer principal (default: git)")
     verify_p.add_argument(
         "--allow-insecure-sim",
@@ -50,7 +50,7 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     # Subcommand: export
-    export_p = subparsers.add_parser("export", help="Export in-toto v1.0 Statement for a commit")
+    export_p = subparsers.add_parser("export", help="Export an unsigned in-toto statement from commit metadata")
     export_p.add_argument("-c", "--commit", default="HEAD", help="Commit ref to inspect (default: HEAD)")
 
     args = parser.parse_args(argv)
@@ -73,9 +73,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     elif args.command == "verify":
-        # Extract commit message using git log
+        # Request only the body so a subject cannot be read as a trailer.
         proc = subprocess.run(
-            ["git", "log", "-1", "--format=%B", args.commit],
+            ["git", "log", "-1", "--format=%b", args.commit],
             capture_output=True,
             text=True,
         )
@@ -100,16 +100,20 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[-] Invalid attestation signature on commit {args.commit}", file=sys.stderr)
             return 3
 
-        print(f"[+] Valid provenance attestation on {args.commit}:")
+        if sig.startswith("sim-sig:"):
+            print("[!] Simulation only. No SSH signature was checked.")
+        else:
+            print(f"[+] SSH signature verified for the recorded digest on {args.commit}.")
+        print(f"  * Digest:    {digest}")
+        print("Reported agent metadata")
         print(f"  * Agent:     {trailers.get('Agent-Identity')}")
         print(f"  * Runtime:   {trailers.get('Agent-Runtime')}")
         print(f"  * Model:     {trailers.get('Agent-Model')}")
-        print(f"  * Digest:    {digest}")
         return 0
 
     elif args.command == "export":
         proc = subprocess.run(
-            ["git", "log", "-1", "--format=%H%x09%an%x09%ct%x09%B", args.commit],
+            ["git", "log", "-1", "--format=%H%x09%an%x09%ct%x09%b", args.commit],
             capture_output=True,
             text=True,
         )

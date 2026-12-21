@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import os
 import shutil
 import subprocess
@@ -83,6 +84,39 @@ class TestCommitAttestation(unittest.TestCase):
         self.assertEqual(parsed.get("Agent-Identity"), "test-agent")
         self.assertEqual(parsed.get("Attestation-Signature"), "sim-sig:abcd1234efgh5678")
 
+    def test_read_legacy_multiline_signature(self):
+        signature = "-----BEGIN SSH SIGNATURE-----\nYWJj\n-----END SSH SIGNATURE-----"
+        message = f"test: example\n\nAttestation-Signature: {signature}\nAgent-Model: sample\n"
+        trailers = extract_trailers(message.replace("\n", "\r\n"))
+        self.assertEqual(trailers["Attestation-Signature"], signature)
+        self.assertEqual(trailers["Agent-Model"], "sample")
+
+    def test_only_final_trailer_paragraph_supplies_metadata(self):
+        example = "test: explain a record\n\nAgent-Identity: example\nAttestation-Digest: example"
+        self.assertEqual(extract_trailers(example + "\n\nEnd of example.\n"), {})
+        self.assertEqual(extract_trailers(example + "\nEnd of example.\n"), {})
+        message = example + "\n \n\nAgent-Identity: actual\nSigned-off-by: contributor\n\n"
+        self.assertEqual(extract_trailers(message), {"Agent-Identity": "actual"})
+
+    def test_label_text_and_nonempty_values_are_preserved(self):
+        label = "first\u2028second"
+        message = (
+            f"Agent-Model: {label}\nAgent-Identity: example\nAgent-Identity: \t\n"
+            "Attestation-Signature: present\nAttestation-Signature:\n"
+        )
+        trailers = extract_trailers(message)
+        self.assertEqual(trailers["Agent-Model"], label)
+        self.assertEqual(trailers["Agent-Identity"], "example")
+        self.assertEqual(trailers["Attestation-Signature"], "present")
+
+    def test_incomplete_block_stops_at_next_trailer(self):
+        trailers = extract_trailers(
+            "Attestation-Signature: earlier\n"
+            "Attestation-Signature: -----BEGIN SSH SIGNATURE-----\n YWJj\nAgent-Model: sample\n"
+        )
+        self.assertFalse(trailers.get("Attestation-Signature"))
+        self.assertEqual(trailers["Agent-Model"], "sample")
+
     def test_build_in_toto_statement(self):
         stmt = build_in_toto_statement(self.attestation)
         self.assertEqual(stmt["_type"], "https://in-toto.io/Statement/v1")
@@ -136,6 +170,36 @@ class TestCommitAttestation(unittest.TestCase):
 
 
 class TestSignerAndCLI(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("ssh-keygen") and shutil.which("git"), "requires OpenSSH and Git")
+    def test_cli_signed_message_round_trip(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            key = Path(tmpdir) / "test_key"
+            subprocess.run(
+                ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)],
+                check=True, capture_output=True,
+            )
+            allowed = Path(tmpdir) / "allowed_signers"
+            allowed.write_text("example " + key.with_suffix(".pub").read_text(encoding="utf-8"), encoding="utf-8")
+            message = Path(tmpdir) / "COMMIT_EDITMSG"
+            message.write_text("test: example\n", encoding="utf-8")
+            self.assertEqual(main(["sign", "--key", str(key), str(message)]), 0)
+            signed = message.read_text(encoding="utf-8")
+            parsed = subprocess.run(
+                ["git", "-c", "trailer.separators=:", "interpret-trailers", "--only-trailers", "--only-input"],
+                input=signed, text=True, capture_output=True, check=True,
+            )
+            self.assertIn("Attestation-Signature:", parsed.stdout)
+            self.assertEqual(extract_trailers(parsed.stdout), extract_trailers(signed))
+
+            # Supply the commit message without creating a Git commit. OpenSSH
+            # still signs and verifies through the real subprocess module.
+            with patch("agent_provenance.cli.subprocess") as git, patch("sys.stdout", new_callable=io.StringIO) as output:
+                git.run.return_value = subprocess.CompletedProcess(["git", "log"], 0, stdout=signed)
+                result = main(["verify", "--allowed-signers", str(allowed), "--principal", "example"])
+            self.assertEqual(result, 0)
+            self.assertIn("SSH signature verified for the recorded digest", output.getvalue())
+            self.assertIn("Reported agent metadata", output.getvalue())
+
     def test_signer_fails_closed_without_key(self):
         signer = ProvenanceSigner()
         with self.assertRaises(SigningError):
