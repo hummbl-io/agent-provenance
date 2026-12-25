@@ -35,6 +35,55 @@ def _run_git(args: List[str], repo_dir: Optional[Path | str] = None) -> subproce
         raise SigningError(f"git unavailable: {exc}") from exc
 
 
+def read_git_commit_headers(
+    commit_oid: str,
+    repo_dir: Optional[Path | str] = None,
+) -> tuple[str, List[str]]:
+    """Read the tree OID and ordered parent OID(s) directly from a raw commit object.
+
+    Uses ``git cat-file commit`` instead of ``git rev-list`` or ``git log %P`` so
+    shallow checkouts (``.git/shallow`` grafts) cannot hide real parent OIDs.
+    """
+    if not is_valid_git_oid(commit_oid):
+        raise SigningError(f"Invalid commit OID: {commit_oid!r}")
+
+    cmd = ["git"]
+    if repo_dir is not None:
+        cmd.extend(["-C", str(repo_dir)])
+    cmd.extend(["cat-file", "commit", commit_oid])
+    try:
+        proc = subprocess.run(cmd, capture_output=True, check=False)
+    except OSError as exc:
+        raise SigningError(f"git unavailable: {exc}") from exc
+    if proc.returncode != 0:
+        stderr = proc.stderr.decode("utf-8", errors="replace").strip() or f"cannot read commit {commit_oid}"
+        raise SigningError(f"Failed to read Git commit object {commit_oid}: {stderr}")
+
+    header_block = proc.stdout.split(b"\n\n", 1)[0]
+    tree_sha: Optional[str] = None
+    parents: List[str] = []
+    for raw_line in header_block.split(b"\n"):
+        if not raw_line or raw_line.startswith(b" "):
+            # Skip continuation lines (e.g. gpgsig or mergetag headers).
+            continue
+        if raw_line.startswith(b"tree "):
+            if tree_sha is not None:
+                raise SigningError(f"Commit {commit_oid} contains duplicate tree header")
+            candidate = raw_line[5:].decode("ascii", errors="replace").strip()
+            if not is_valid_git_oid(candidate):
+                raise SigningError(f"Commit {commit_oid} contains invalid tree OID: {candidate!r}")
+            tree_sha = candidate
+        elif raw_line.startswith(b"parent "):
+            candidate = raw_line[7:].decode("ascii", errors="replace").strip()
+            if not is_valid_git_oid(candidate):
+                raise SigningError(f"Commit {commit_oid} contains invalid parent OID: {candidate!r}")
+            parents.append(candidate)
+
+    if tree_sha is None:
+        raise SigningError(f"Commit {commit_oid} is missing a tree header")
+    return tree_sha, parents
+
+
 def resolve_git_commit_context(
     repo_dir: Optional[Path | str] = None,
     *,
@@ -58,17 +107,27 @@ def resolve_git_commit_context(
         raise SigningError(f"git write-tree returned invalid tree OID: {tree_sha!r}")
 
     if amend:
-        rev_list = _run_git(["rev-list", "--parents", "-n", "1", "HEAD"], repo_dir=repo_dir)
-        if rev_list.returncode != 0:
-            stderr = rev_list.stderr.strip() or "cannot resolve HEAD for --amend"
+        head_proc = _run_git(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], repo_dir=repo_dir)
+        if head_proc.returncode != 0:
+            stderr = head_proc.stderr.strip() or "cannot resolve HEAD for --amend"
             raise SigningError(f"Failed to resolve HEAD parents for --amend: {stderr}")
-        tokens = rev_list.stdout.strip().split()
-        if not tokens or not is_valid_git_oid(tokens[0]):
-            raise SigningError("Failed to parse HEAD parents for --amend")
-        parents = tokens[1:]
-        for parent in parents:
-            if not is_valid_git_oid(parent):
-                raise SigningError(f"Invalid parent OID from HEAD: {parent!r}")
+        head_sha = head_proc.stdout.strip()
+        if not is_valid_git_oid(head_sha):
+            raise SigningError(f"Invalid HEAD commit OID for --amend: {head_sha!r}")
+        _, parents = read_git_commit_headers(head_sha, repo_dir=repo_dir)
+
+        # Detect shallow/graft boundaries where `git commit --amend` would drop
+        # HEAD's recorded commit-object parents and produce a different lineage.
+        rev_list = _run_git(["rev-list", "--parents", "-n", "1", head_sha], repo_dir=repo_dir)
+        if rev_list.returncode == 0:
+            tokens = rev_list.stdout.strip().split()
+            visible_parents = tokens[1:] if tokens and tokens[0] == head_sha else None
+            if visible_parents is not None and visible_parents != parents:
+                raise SigningError(
+                    f"Cannot bind --amend parents for shallow or grafted boundary commit {head_sha}: "
+                    "git commit --amend would drop commit-object parent(s). "
+                    "Deepen the checkout (e.g. git fetch --deepen=1) or pass explicit --parent / --no-parents."
+                )
         return tree_sha, parents
 
     head_proc = _run_git(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], repo_dir=repo_dir)

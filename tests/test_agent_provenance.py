@@ -500,12 +500,233 @@ class TestSignerAndCLI(unittest.TestCase):
         tree = "a" * 40
         commit = "b" * 40
         with patch("agent_provenance.cli._resolve_commit_oid", return_value=(commit, "")), patch(
+            "agent_provenance.cli.read_git_commit_headers", return_value=(tree, [])
+        ), patch(
             "agent_provenance.cli.subprocess.run",
-            return_value=subprocess.CompletedProcess(["git", "log"], 0, stdout=tree.encode() + b"\x00\x00\xff\xfe", stderr=b""),
+            return_value=subprocess.CompletedProcess(["git", "log"], 0, stdout=b"\xff\xfe", stderr=b""),
         ), patch("sys.stderr", new_callable=io.StringIO) as err:
             rc = main(["verify", "-c", commit, "--allow-insecure-sim"])
         self.assertEqual(rc, 1)
         self.assertIn("not valid UTF-8", err.getvalue())
+
+    @unittest.skipUnless(shutil.which("ssh-keygen") and shutil.which("git"), "requires OpenSSH and Git")
+    def test_shallow_clone_verify_export_and_amend_preserve_commit_parents(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            key, allowed = _init_ssh_key(tmp, principal="agent")
+            origin = tmp / "origin"
+            origin.mkdir()
+            _run_git(origin, "init", "-b", "main")
+
+            # Root commit
+            (origin / "base.txt").write_text("v1\n", encoding="utf-8")
+            _run_git(origin, "add", "base.txt")
+            m1 = tmp / "m1.txt"
+            m1.write_text("feat: root\n", encoding="utf-8")
+            self.assertEqual(main(["sign", "--repo", str(origin), "--key", str(key), str(m1)]), 0)
+            _run_git(origin, "commit", "-F", str(m1))
+
+            # Side branch commit + main branch commit -> 2-parent merge commit at tip
+            _run_git(origin, "checkout", "-b", "side")
+            (origin / "side.txt").write_text("side\n", encoding="utf-8")
+            _run_git(origin, "add", "side.txt")
+            m_side = tmp / "m_side.txt"
+            m_side.write_text("feat: side\n", encoding="utf-8")
+            self.assertEqual(main(["sign", "--repo", str(origin), "--key", str(key), str(m_side)]), 0)
+            _run_git(origin, "commit", "-F", str(m_side))
+
+            _run_git(origin, "checkout", "main")
+            (origin / "main.txt").write_text("main\n", encoding="utf-8")
+            _run_git(origin, "add", "main.txt")
+            m_main = tmp / "m_main.txt"
+            m_main.write_text("feat: main\n", encoding="utf-8")
+            self.assertEqual(main(["sign", "--repo", str(origin), "--key", str(key), str(m_main)]), 0)
+            _run_git(origin, "commit", "-F", str(m_main))
+
+            _run_git(origin, "merge", "--no-commit", "--no-ff", "side")
+            m_merge = tmp / "m_merge.txt"
+            m_merge.write_text("merge: tip commit with two parents\n", encoding="utf-8")
+            self.assertEqual(main(["sign", "--repo", str(origin), "--key", str(key), str(m_merge)]), 0)
+            _run_git(origin, "commit", "-F", str(m_merge))
+
+            # Full-repo export digest baseline
+            with patch("sys.stdout", new_callable=io.StringIO) as full_out:
+                self.assertEqual(main(["export", "--repo", str(origin), "-c", "HEAD"]), 0)
+            full_stmt = json.loads(full_out.getvalue())
+
+            # Create a --depth=1 shallow clone where git log %P returns empty string
+            shallow = tmp / "shallow"
+            _run_git(tmp, "clone", "--depth=1", origin.resolve().as_uri(), str(shallow))
+            self.assertEqual(_run_git(shallow, "log", "-1", "--format=%P", "HEAD").stdout.strip(), "")
+
+            # 1. Verify succeeds in the shallow clone despite empty %P
+            self.assertEqual(
+                main(
+                    [
+                        "verify",
+                        "--repo",
+                        str(shallow),
+                        "-c",
+                        "HEAD",
+                        "--allowed-signers",
+                        str(allowed),
+                        "--principal",
+                        "agent",
+                    ]
+                ),
+                0,
+            )
+
+            # 2. Export in the shallow clone produces the exact same attestationSha256
+            with patch("sys.stdout", new_callable=io.StringIO) as shallow_out:
+                self.assertEqual(main(["export", "--repo", str(shallow), "-c", "HEAD"]), 0)
+            shallow_stmt = json.loads(shallow_out.getvalue())
+            self.assertEqual(
+                shallow_stmt["subject"][0]["digest"]["attestationSha256"],
+                full_stmt["subject"][0]["digest"]["attestationSha256"],
+            )
+
+            # 3. sign --amend directly on the shallow boundary commit fails closed
+            # because `git commit --amend` would drop its commit-object parents.
+            (shallow / "amended.txt").write_text("amended in shallow\n", encoding="utf-8")
+            _run_git(shallow, "add", "amended.txt")
+            m_amend_boundary = tmp / "m_amend_boundary.txt"
+            m_amend_boundary.write_text("merge: amend boundary attempt\n", encoding="utf-8")
+            with patch("sys.stderr", new_callable=io.StringIO) as amend_err:
+                rc_boundary = main(
+                    ["sign", "--repo", str(shallow), "--amend", "--key", str(key), str(m_amend_boundary)]
+                )
+            self.assertEqual(rc_boundary, 1)
+            self.assertIn("shallow or grafted boundary", amend_err.getvalue())
+
+            # 4. A new commit built on top of the shallow boundary can be signed,
+            # amended with --amend, and verified cleanly with its real parent preserved.
+            m_top = tmp / "m_top.txt"
+            m_top.write_text("feat: commit on top of shallow tip\n", encoding="utf-8")
+            self.assertEqual(main(["sign", "--repo", str(shallow), "--key", str(key), str(m_top)]), 0)
+            _run_git(shallow, "commit", "-F", str(m_top))
+            self.assertEqual(
+                main(
+                    [
+                        "verify",
+                        "--repo",
+                        str(shallow),
+                        "-c",
+                        "HEAD",
+                        "--allowed-signers",
+                        str(allowed),
+                        "--principal",
+                        "agent",
+                    ]
+                ),
+                0,
+            )
+
+            (shallow / "amended.txt").write_text("amended child in shallow\n", encoding="utf-8")
+            _run_git(shallow, "add", "amended.txt")
+            m_amend_child = tmp / "m_amend_child.txt"
+            m_amend_child.write_text("feat: amended child on shallow tip\n", encoding="utf-8")
+            self.assertEqual(
+                main(["sign", "--repo", str(shallow), "--amend", "--key", str(key), str(m_amend_child)]),
+                0,
+            )
+            self.assertNotIn("Attestation-Parents: none", m_amend_child.read_text(encoding="utf-8"))
+            _run_git(shallow, "commit", "--amend", "-F", str(m_amend_child))
+            self.assertEqual(
+                main(
+                    [
+                        "verify",
+                        "--repo",
+                        str(shallow),
+                        "-c",
+                        "HEAD",
+                        "--allowed-signers",
+                        str(allowed),
+                        "--principal",
+                        "agent",
+                    ]
+                ),
+                0,
+            )
+
+    def test_non_ascii_tree_parents_and_sim_sig_fail_closed_without_type_error(self):
+        tree = "a" * 40
+        base = (
+            "feat: non-ascii check\n\n"
+            "Agent-Identity: agy\n"
+            "Agent-Runtime: cli\n"
+            "Agent-Model: m\n"
+            "Agent-Tier: standard\n"
+            "Attestation-Version: 2\n"
+            f"Attestation-Tree: {tree}\n"
+            "Attestation-Parents: none\n"
+            "Attestation-Timestamp: 1730000000\n"
+            f"Attestation-Digest: {'0' * 64}\n"
+            "Attestation-Signature: sim-sig:café\n"
+        )
+        res_tree = verify_commit_attestation(
+            base.replace(f"Attestation-Tree: {tree}", "Attestation-Tree: café"),
+            tree_sha=tree,
+            parents=[],
+            allow_insecure_sim=True,
+        )
+        self.assertFalse(res_tree.ok)
+        self.assertEqual(res_tree.exit_code, 3)
+
+        res_parents = verify_commit_attestation(
+            base.replace("Attestation-Parents: none", "Attestation-Parents: 日本語"),
+            tree_sha=tree,
+            parents=[],
+            allow_insecure_sim=True,
+        )
+        self.assertFalse(res_parents.ok)
+        self.assertEqual(res_parents.exit_code, 3)
+
+        self.assertFalse(verify_attestation_signature("0" * 64, "sim-sig:café", allow_insecure_sim=True))
+
+    def test_empty_duplicate_provenance_trailer_rejected_by_verify(self):
+        tree = "a" * 40
+        agent = AgentIdentity(agent_id="agy", runtime="cli", model_name="m")
+        att = CommitAttestation(
+            commit_sha="HEAD",
+            repo="r",
+            author="a",
+            agent=agent,
+            timestamp=1730000000,
+            tree_sha=tree,
+            parents=[],
+        )
+        att.signature = ProvenanceSigner(allow_insecure_sim=True).sign_digest(att.payload_digest())
+        msg = f"feat: empty dup\n\nAgent-Identity: \t\n{att.to_trailers()}\n"
+        res = verify_commit_attestation(msg, tree_sha=tree, parents=[], allow_insecure_sim=True)
+        self.assertFalse(res.ok)
+        self.assertEqual(res.exit_code, 3)
+        self.assertIn("Duplicate provenance trailer", res.reason)
+
+    def test_export_handles_out_of_range_attestation_timestamp(self):
+        commit = "c" * 40
+        tree = "a" * 40
+        body = (
+            "Agent-Identity: agy\n"
+            "Agent-Runtime: cli\n"
+            "Agent-Model: m\n"
+            "Agent-Tier: standard\n"
+            "Attestation-Version: 2\n"
+            f"Attestation-Tree: {tree}\n"
+            "Attestation-Parents: none\n"
+            f"Attestation-Timestamp: {'9' * 40}\n"
+        )
+        log_out = f"{commit}\x00alice\x001730000000\x00{body}"
+        with patch("agent_provenance.cli._resolve_commit_oid", return_value=(commit, "")), patch(
+            "agent_provenance.cli.read_git_commit_headers", return_value=(tree, [])
+        ), patch(
+            "agent_provenance.cli.subprocess.run",
+            return_value=subprocess.CompletedProcess(["git", "log"], 0, stdout=log_out, stderr=""),
+        ), patch("sys.stdout", new_callable=io.StringIO) as out:
+            rc = main(["export", "-c", commit])
+        self.assertEqual(rc, 0)
+        stmt = json.loads(out.getvalue())
+        self.assertEqual(stmt["predicate"]["buildDefinition"]["internalParameters"]["timestamp"], 1730000000.0)
 
     def test_sign_rejects_trailer_injection_in_env(self):
         tree = "a" * 40

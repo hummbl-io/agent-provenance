@@ -266,11 +266,13 @@ def _parse_terminal_trailers(commit_message: str) -> tuple[Dict[str, str], List[
         if not match:
             return {}, []  # Prose disqualifies the paragraph.
         name, value = match[1], match[2].strip(" \t")
-        if not value or not _PROVENANCE_TRAILER_NAME_RE.fullmatch(name):
+        if not _PROVENANCE_TRAILER_NAME_RE.fullmatch(name):
             continue
         if name in seen_provenance and name not in duplicates:
             duplicates.append(name)
         seen_provenance.add(name)
+        if not value:
+            continue
         if name == "Attestation-Signature" and value == _SSH_BEGIN:
             # A malformed block must invalidate any earlier signature.
             value, index = _read_ssh_block(lines, index)
@@ -309,7 +311,7 @@ def verify_attestation_signature(
         return False
 
     if signature.startswith("sim-sig:"):
-        if not allow_insecure_sim:
+        if not allow_insecure_sim or not signature.isascii():
             return False
         expected = f"sim-sig:{hashlib.sha256(digest.encode('utf-8')).hexdigest()[:16]}"
         return hmac.compare_digest(signature, expected)
@@ -428,7 +430,7 @@ def verify_commit_attestation(
             )
 
     recorded_tree = trailers.get("Attestation-Tree", "")
-    if not recorded_tree or not hmac.compare_digest(recorded_tree, validated_tree):
+    if not is_valid_git_oid(recorded_tree) or not hmac.compare_digest(recorded_tree, validated_tree):
         return CommitVerificationResult(
             ok=False,
             reason="Attestation-Tree does not match commit tree",
@@ -438,7 +440,10 @@ def verify_commit_attestation(
 
     expected_parents = " ".join(validated_parents) if validated_parents else "none"
     recorded_parents = trailers.get("Attestation-Parents", "")
-    if not recorded_parents or not hmac.compare_digest(recorded_parents, expected_parents):
+    valid_recorded_parents = recorded_parents == "none" or (
+        bool(recorded_parents) and all(is_valid_git_oid(p) for p in recorded_parents.split(" "))
+    )
+    if not valid_recorded_parents or not hmac.compare_digest(recorded_parents, expected_parents):
         return CommitVerificationResult(
             ok=False,
             reason="Attestation-Parents does not match commit parents",

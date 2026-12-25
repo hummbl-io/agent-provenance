@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -19,9 +21,33 @@ from agent_provenance.attestation import (
     is_valid_git_oid,
     verify_commit_attestation,
 )
-from agent_provenance.signer import ProvenanceSigner, SigningError, resolve_git_commit_context
+from agent_provenance.signer import (
+    ProvenanceSigner,
+    SigningError,
+    read_git_commit_headers,
+    resolve_git_commit_context,
+)
 
 _CANONICAL_UINT_RE = re.compile(r"^(?:0|[1-9][0-9]*)$")
+
+
+def _safe_statement_timestamp(raw_att_ts: str, fallback_ts: float) -> float:
+    """Parse an attestation timestamp safely for in-toto export, falling back on range errors."""
+    if _CANONICAL_UINT_RE.fullmatch(raw_att_ts):
+        try:
+            candidate = float(int(raw_att_ts))
+            if math.isfinite(candidate):
+                time.gmtime(candidate)
+                return candidate
+        except (ValueError, OverflowError, OSError):
+            pass
+    try:
+        if math.isfinite(fallback_ts):
+            time.gmtime(fallback_ts)
+            return fallback_ts
+    except (ValueError, OverflowError, OSError):
+        pass
+    return 0.0
 
 
 def _git_cmd(repo: Optional[str], *args: str) -> list[str]:
@@ -159,10 +185,18 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Error reading commit {args.commit}: {err}", file=sys.stderr)
             return 1
 
-        # Request tree, parents, and body only so a subject cannot be read as a trailer.
+        # Read tree and ordered parents directly from the commit object so
+        # shallow checkouts (.git/shallow grafts) cannot hide real parents,
+        # and read %b separately so the subject line cannot be parsed as a trailer.
+        try:
+            tree_sha, parents = read_git_commit_headers(commit_oid, repo_dir=args.repo)
+        except SigningError as exc:
+            print(f"Error reading commit {args.commit}: {exc}", file=sys.stderr)
+            return 1
+
         try:
             proc = subprocess.run(
-                _git_cmd(args.repo, "log", "-1", "--format=%T%x00%P%x00%b", commit_oid),
+                _git_cmd(args.repo, "log", "-1", "--format=%b", commit_oid),
                 capture_output=True,
                 check=False,
             )
@@ -174,18 +208,10 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Error reading commit {args.commit}: {stderr}", file=sys.stderr)
             return 1
         try:
-            stdout_text = proc.stdout.decode("utf-8", errors="strict")
+            body = proc.stdout.decode("utf-8", errors="strict")
         except UnicodeDecodeError as exc:
             print(f"Error reading commit {args.commit}: commit message is not valid UTF-8 ({exc})", file=sys.stderr)
             return 1
-
-        parts = stdout_text.split("\x00", 2)
-        if len(parts) != 3:
-            print(f"Error reading commit {args.commit}: unexpected git log output format", file=sys.stderr)
-            return 1
-
-        tree_sha, parents_raw, body = parts[0].strip(), parts[1].strip(), parts[2]
-        parents = parents_raw.split() if parents_raw else []
 
         result = verify_commit_attestation(
             body,
@@ -227,8 +253,14 @@ def main(argv: list[str] | None = None) -> int:
             return 1
 
         try:
+            tree_sha, parents = read_git_commit_headers(commit_oid, repo_dir=args.repo)
+        except SigningError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+
+        try:
             proc = subprocess.run(
-                _git_cmd(args.repo, "log", "-1", "--format=%H%x00%T%x00%P%x00%an%x00%ct%x00%b", commit_oid),
+                _git_cmd(args.repo, "log", "-1", "--format=%H%x00%an%x00%ct%x00%b", commit_oid),
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -242,17 +274,18 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Error: {proc.stderr}", file=sys.stderr)
             return 1
 
-        parts = proc.stdout.split("\x00", 5)
-        if len(parts) < 6:
+        parts = proc.stdout.split("\x00", 3)
+        if len(parts) < 4:
             print("Error: unexpected git log output format", file=sys.stderr)
             return 1
 
         commit_sha = parts[0].strip()
-        tree_sha = parts[1].strip()
-        parents = parts[2].strip().split() if parts[2].strip() else []
-        author = parts[3] or "unknown"
-        commit_ts = float(parts[4]) if parts[4].isdigit() else 0.0
-        msg = parts[5]
+        author = parts[1] or "unknown"
+        try:
+            commit_ts = float(int(parts[2])) if parts[2].isdigit() else 0.0
+        except (ValueError, OverflowError):
+            commit_ts = 0.0
+        msg = parts[3]
 
         trailers = extract_trailers(msg)
         agent = AgentIdentity(
@@ -263,7 +296,7 @@ def main(argv: list[str] | None = None) -> int:
             session_id=trailers.get("Agent-Session") or None,
         )
         raw_att_ts = trailers.get("Attestation-Timestamp", "")
-        att_ts = float(int(raw_att_ts)) if _CANONICAL_UINT_RE.fullmatch(raw_att_ts) else commit_ts
+        att_ts = _safe_statement_timestamp(raw_att_ts, commit_ts)
         use_commit_bound = (
             trailers.get("Attestation-Version") == "2"
             and is_valid_git_oid(tree_sha)
