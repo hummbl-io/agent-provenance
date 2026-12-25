@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import shutil
 import subprocess
@@ -15,11 +16,51 @@ from agent_provenance.attestation import (
     AgentIdentity,
     CommitAttestation,
     build_in_toto_statement,
+    commit_bound_digest,
     extract_trailers,
+    is_valid_git_oid,
     verify_attestation_signature,
+    verify_commit_attestation,
 )
 from agent_provenance.cli import main
 from agent_provenance.signer import ProvenanceSigner, SigningError
+
+
+def _run_git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    env.update(
+        {
+            "GIT_AUTHOR_NAME": "test-author",
+            "GIT_AUTHOR_EMAIL": "author@example.com",
+            "GIT_COMMITTER_NAME": "test-committer",
+            "GIT_COMMITTER_EMAIL": "committer@example.com",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1",
+        }
+    )
+    return subprocess.run(
+        ["git", "-C", str(repo), *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=env,
+        check=True,
+    )
+
+
+def _init_ssh_key(tmpdir: Path, principal: str = "example") -> tuple[Path, Path]:
+    key = tmpdir / "test_key"
+    subprocess.run(
+        ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)],
+        check=True,
+        capture_output=True,
+    )
+    allowed = tmpdir / "allowed_signers"
+    allowed.write_text(
+        f"{principal} " + key.with_suffix(".pub").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    return key, allowed
 
 
 class TestAgentIdentity(unittest.TestCase):
@@ -173,32 +214,357 @@ class TestSignerAndCLI(unittest.TestCase):
     @unittest.skipUnless(shutil.which("ssh-keygen") and shutil.which("git"), "requires OpenSSH and Git")
     def test_cli_signed_message_round_trip(self):
         with tempfile.TemporaryDirectory() as tmpdir:
-            key = Path(tmpdir) / "test_key"
-            subprocess.run(
-                ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)],
-                check=True, capture_output=True,
-            )
-            allowed = Path(tmpdir) / "allowed_signers"
-            allowed.write_text("example " + key.with_suffix(".pub").read_text(encoding="utf-8"), encoding="utf-8")
-            message = Path(tmpdir) / "COMMIT_EDITMSG"
-            message.write_text("test: example\n", encoding="utf-8")
-            self.assertEqual(main(["sign", "--key", str(key), str(message)]), 0)
+            tmp = Path(tmpdir)
+            key, allowed = _init_ssh_key(tmp, principal="example")
+            repo = tmp / "repo"
+            repo.mkdir()
+            _run_git(repo, "init", "-b", "main")
+            (repo / "hello.txt").write_text("hello world\n", encoding="utf-8")
+            _run_git(repo, "add", "hello.txt")
+
+            message = tmp / "COMMIT_EDITMSG"
+            message.write_text("test: root commit example\n", encoding="utf-8")
+            with patch.dict(
+                os.environ,
+                {
+                    "COMMIT_AGENT": "agy",
+                    "AGENT_RUNTIME": "cli",
+                    "AGENT_MODEL": "test-model",
+                    "AGENT_TIER": "frontier",
+                    "AGENT_SESSION_ID": "sess-root-1",
+                },
+                clear=False,
+            ):
+                self.assertEqual(main(["sign", "--repo", str(repo), "--key", str(key), str(message)]), 0)
+
             signed = message.read_text(encoding="utf-8")
             parsed = subprocess.run(
                 ["git", "-c", "trailer.separators=:", "interpret-trailers", "--only-trailers", "--only-input"],
-                input=signed, text=True, capture_output=True, check=True,
+                input=signed,
+                text=True,
+                encoding="utf-8",
+                capture_output=True,
+                check=True,
             )
             self.assertIn("Attestation-Signature:", parsed.stdout)
+            self.assertIn("Attestation-Tree:", parsed.stdout)
+            self.assertIn("Attestation-Parents: none", parsed.stdout)
             self.assertEqual(extract_trailers(parsed.stdout), extract_trailers(signed))
 
-            # Supply the commit message without creating a Git commit. OpenSSH
-            # still signs and verifies through the real subprocess module.
-            with patch("agent_provenance.cli.subprocess") as git, patch("sys.stdout", new_callable=io.StringIO) as output:
-                git.run.return_value = subprocess.CompletedProcess(["git", "log"], 0, stdout=signed)
-                result = main(["verify", "--allowed-signers", str(allowed), "--principal", "example"])
+            _run_git(repo, "commit", "-F", str(message))
+
+            with patch("sys.stdout", new_callable=io.StringIO) as output:
+                result = main(
+                    [
+                        "verify",
+                        "--repo",
+                        str(repo),
+                        "-c",
+                        "HEAD",
+                        "--allowed-signers",
+                        str(allowed),
+                        "--principal",
+                        "example",
+                    ]
+                )
             self.assertEqual(result, 0)
-            self.assertIn("SSH signature verified for the recorded digest", output.getvalue())
-            self.assertIn("Reported agent metadata", output.getvalue())
+            out_text = output.getvalue()
+            self.assertIn("SSH signature verified for commit-bound digest", out_text)
+            self.assertIn("Verified agent metadata", out_text)
+            self.assertIn("Parents:   none", out_text)
+            self.assertIn("Session:   sess-root-1", out_text)
+
+    @unittest.skipUnless(shutil.which("ssh-keygen") and shutil.which("git"), "requires OpenSSH and Git")
+    def test_cross_commit_replay_different_tree_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            key, allowed = _init_ssh_key(tmp, principal="agent")
+            repo = tmp / "repo"
+            repo.mkdir()
+            _run_git(repo, "init", "-b", "main")
+            (repo / "app.py").write_text("print('safe')\n", encoding="utf-8")
+            _run_git(repo, "add", "app.py")
+
+            msg1 = tmp / "m1.txt"
+            msg1.write_text("feat: safe change\n", encoding="utf-8")
+            self.assertEqual(main(["sign", "--repo", str(repo), "--key", str(key), str(msg1)]), 0)
+            _run_git(repo, "commit", "-F", str(msg1))
+            self.assertEqual(
+                main(["verify", "--repo", str(repo), "-c", "HEAD", "--allowed-signers", str(allowed), "--principal", "agent"]),
+                0,
+            )
+
+            # Copy trailers verbatim onto a second commit with modified file contents.
+            trailers_body = _run_git(repo, "log", "-1", "--format=%b", "HEAD").stdout
+            (repo / "app.py").write_text("print('backdoor')\n", encoding="utf-8")
+            _run_git(repo, "add", "app.py")
+            msg2 = tmp / "m2.txt"
+            msg2.write_text("fix: replayed commit\n\n" + trailers_body, encoding="utf-8")
+            _run_git(repo, "commit", "-F", str(msg2))
+
+            with patch("sys.stderr", new_callable=io.StringIO) as err:
+                rc = main(
+                    ["verify", "--repo", str(repo), "-c", "HEAD", "--allowed-signers", str(allowed), "--principal", "agent"]
+                )
+            self.assertEqual(rc, 3)
+            self.assertIn("Attestation-Tree does not match commit tree", err.getvalue())
+
+    @unittest.skipUnless(shutil.which("ssh-keygen") and shutil.which("git"), "requires OpenSSH and Git")
+    def test_cross_commit_replay_same_tree_different_parent_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            key, allowed = _init_ssh_key(tmp, principal="agent")
+            repo = tmp / "repo"
+            repo.mkdir()
+            _run_git(repo, "init", "-b", "main")
+            (repo / "a.txt").write_text("v1\n", encoding="utf-8")
+            _run_git(repo, "add", "a.txt")
+            msg1 = tmp / "m1.txt"
+            msg1.write_text("feat: initial\n", encoding="utf-8")
+            self.assertEqual(main(["sign", "--repo", str(repo), "--key", str(key), str(msg1)]), 0)
+            _run_git(repo, "commit", "-F", str(msg1))
+            body1 = _run_git(repo, "log", "-1", "--format=%b", "HEAD").stdout
+
+            # Create a second commit with the EXACT SAME tree (--allow-empty) but a different parent.
+            msg2 = tmp / "m2.txt"
+            msg2.write_text("chore: replay same tree onto child commit\n\n" + body1, encoding="utf-8")
+            _run_git(repo, "commit", "--allow-empty", "-F", str(msg2))
+
+            with patch("sys.stderr", new_callable=io.StringIO) as err:
+                rc = main(
+                    ["verify", "--repo", str(repo), "-c", "HEAD", "--allowed-signers", str(allowed), "--principal", "agent"]
+                )
+            self.assertEqual(rc, 3)
+            self.assertIn("Attestation-Parents does not match commit parents", err.getvalue())
+
+    @unittest.skipUnless(shutil.which("ssh-keygen") and shutil.which("git"), "requires OpenSSH and Git")
+    def test_metadata_tampering_on_same_commit_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            key, allowed = _init_ssh_key(tmp, principal="agent")
+            repo = tmp / "repo"
+            repo.mkdir()
+            _run_git(repo, "init", "-b", "main")
+            (repo / "f.txt").write_text("content\n", encoding="utf-8")
+            _run_git(repo, "add", "f.txt")
+            msg = tmp / "m.txt"
+            msg.write_text("feat: original\n", encoding="utf-8")
+            with patch.dict(os.environ, {"COMMIT_AGENT": "legit-agent", "AGENT_MODEL": "real-model"}, clear=False):
+                self.assertEqual(main(["sign", "--repo", str(repo), "--key", str(key), str(msg)]), 0)
+
+            # Tamper Agent-Identity after signing, keeping tree, parents, digest, and signature intact.
+            tampered = msg.read_text(encoding="utf-8").replace("Agent-Identity: legit-agent", "Agent-Identity: spoofed-agent")
+            msg.write_text(tampered, encoding="utf-8")
+            _run_git(repo, "commit", "-F", str(msg))
+
+            with patch("sys.stderr", new_callable=io.StringIO) as err:
+                rc = main(
+                    ["verify", "--repo", str(repo), "-c", "HEAD", "--allowed-signers", str(allowed), "--principal", "agent"]
+                )
+            self.assertEqual(rc, 3)
+            self.assertIn("Attestation-Digest does not match recomputed commit-bound digest", err.getvalue())
+
+    @unittest.skipUnless(shutil.which("ssh-keygen") and shutil.which("git"), "requires OpenSSH and Git")
+    def test_legacy_v1_unbound_trailers_fail_closed(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            key, allowed = _init_ssh_key(tmp, principal="agent")
+            repo = tmp / "repo"
+            repo.mkdir()
+            _run_git(repo, "init", "-b", "main")
+            (repo / "f.txt").write_text("content\n", encoding="utf-8")
+            _run_git(repo, "add", "f.txt")
+
+            # Construct a genuine legacy v1 unbound signature using the real authorized key.
+            signer = ProvenanceSigner(key_path=key)
+            legacy_signed = signer.sign_commit_message("feat: legacy unbound\n")
+            msg = tmp / "legacy.txt"
+            msg.write_text(legacy_signed, encoding="utf-8")
+            _run_git(repo, "commit", "-F", str(msg))
+
+            with patch("sys.stderr", new_callable=io.StringIO) as err:
+                rc = main(
+                    ["verify", "--repo", str(repo), "-c", "HEAD", "--allowed-signers", str(allowed), "--principal", "agent"]
+                )
+            self.assertEqual(rc, 3)
+            self.assertIn("Attestation-Version", err.getvalue())
+
+    @unittest.skipUnless(shutil.which("ssh-keygen") and shutil.which("git"), "requires OpenSSH and Git")
+    def test_duplicate_provenance_trailer_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            key, allowed = _init_ssh_key(tmp, principal="agent")
+            repo = tmp / "repo"
+            repo.mkdir()
+            _run_git(repo, "init", "-b", "main")
+            (repo / "f.txt").write_text("content\n", encoding="utf-8")
+            _run_git(repo, "add", "f.txt")
+            msg = tmp / "dup.txt"
+            msg.write_text("feat: dup check\n", encoding="utf-8")
+            self.assertEqual(main(["sign", "--repo", str(repo), "--key", str(key), str(msg)]), 0)
+            signed = msg.read_text(encoding="utf-8")
+            # Prepend a conflicting Agent-Identity line inside the final trailer paragraph.
+            poisoned = signed.replace("Agent-Identity:", "Agent-Identity: decoy-agent\nAgent-Identity:", 1)
+            msg.write_text(poisoned, encoding="utf-8")
+            _run_git(repo, "commit", "-F", str(msg))
+
+            with patch("sys.stderr", new_callable=io.StringIO) as err:
+                rc = main(
+                    ["verify", "--repo", str(repo), "-c", "HEAD", "--allowed-signers", str(allowed), "--principal", "agent"]
+                )
+            self.assertEqual(rc, 3)
+            self.assertIn("Duplicate provenance trailer", err.getvalue())
+
+    @unittest.skipUnless(shutil.which("ssh-keygen") and shutil.which("git"), "requires OpenSSH and Git")
+    def test_merge_and_amend_and_utf8_and_export_round_trip(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            key, allowed = _init_ssh_key(tmp, principal="agent")
+            repo = tmp / "repo"
+            repo.mkdir()
+            _run_git(repo, "init", "-b", "main")
+
+            # 1. Root commit with non-ASCII UTF-8 body
+            (repo / "base.txt").write_text("base\n", encoding="utf-8")
+            _run_git(repo, "add", "base.txt")
+            m_root = tmp / "root.txt"
+            m_root.write_text("feat: root commit\n\nUnicode body: café — 日本語 — λ\n", encoding="utf-8")
+            self.assertEqual(main(["sign", "--repo", str(repo), "--key", str(key), str(m_root)]), 0)
+            _run_git(repo, "commit", "-F", str(m_root))
+            self.assertEqual(
+                main(["verify", "--repo", str(repo), "-c", "HEAD", "--allowed-signers", str(allowed), "--principal", "agent"]),
+                0,
+            )
+
+            # 2. Side branch commit + main branch commit -> merge commit (2 parents)
+            _run_git(repo, "checkout", "-b", "side")
+            (repo / "side.txt").write_text("side\n", encoding="utf-8")
+            _run_git(repo, "add", "side.txt")
+            m_side = tmp / "side.txt"
+            m_side.write_text("feat: side branch\n", encoding="utf-8")
+            self.assertEqual(main(["sign", "--repo", str(repo), "--key", str(key), str(m_side)]), 0)
+            _run_git(repo, "commit", "-F", str(m_side))
+
+            _run_git(repo, "checkout", "main")
+            (repo / "main.txt").write_text("main\n", encoding="utf-8")
+            _run_git(repo, "add", "main.txt")
+            m_main = tmp / "main.txt"
+            m_main.write_text("feat: main branch\n", encoding="utf-8")
+            self.assertEqual(main(["sign", "--repo", str(repo), "--key", str(key), str(m_main)]), 0)
+            _run_git(repo, "commit", "-F", str(m_main))
+
+            _run_git(repo, "merge", "--no-commit", "--no-ff", "side")
+            m_merge = tmp / "merge.txt"
+            m_merge.write_text("merge: bring side into main\n", encoding="utf-8")
+            self.assertEqual(main(["sign", "--repo", str(repo), "--key", str(key), str(m_merge)]), 0)
+            _run_git(repo, "commit", "-F", str(m_merge))
+            self.assertEqual(
+                main(["verify", "--repo", str(repo), "-c", "HEAD", "--allowed-signers", str(allowed), "--principal", "agent"]),
+                0,
+            )
+
+            # 3. Amend the merge commit (preserves both parents!)
+            (repo / "amended.txt").write_text("extra\n", encoding="utf-8")
+            _run_git(repo, "add", "amended.txt")
+            m_amend = tmp / "amend.txt"
+            m_amend.write_text("merge: amended merge commit\n", encoding="utf-8")
+            self.assertEqual(main(["sign", "--repo", str(repo), "--amend", "--key", str(key), str(m_amend)]), 0)
+            _run_git(repo, "commit", "--amend", "-F", str(m_amend))
+            self.assertEqual(
+                main(["verify", "--repo", str(repo), "-c", "HEAD", "--allowed-signers", str(allowed), "--principal", "agent"]),
+                0,
+            )
+
+            # 4. Export matches gitTree and Attestation-Digest
+            with patch("sys.stdout", new_callable=io.StringIO) as exp_out:
+                self.assertEqual(main(["export", "--repo", str(repo), "-c", "HEAD"]), 0)
+            stmt = json.loads(exp_out.getvalue())
+            actual_tree = _run_git(repo, "log", "-1", "--format=%T", "HEAD").stdout.strip()
+            body = _run_git(repo, "log", "-1", "--format=%b", "HEAD").stdout
+            trailers = extract_trailers(body)
+            self.assertEqual(stmt["subject"][0]["digest"]["gitTree"], actual_tree)
+            self.assertEqual(stmt["subject"][0]["digest"]["attestationSha256"], trailers["Attestation-Digest"])
+
+    def test_verify_rejects_git_option_injection(self):
+        with patch("sys.stderr", new_callable=io.StringIO) as err:
+            rc = main(["verify", "--commit=--all", "--allow-insecure-sim"])
+        self.assertEqual(rc, 1)
+        self.assertIn("Invalid commit reference", err.getvalue())
+
+        with patch("sys.stderr", new_callable=io.StringIO) as err_exp:
+            rc_exp = main(["export", "--commit=--all"])
+        self.assertEqual(rc_exp, 1)
+        self.assertIn("Invalid commit reference", err_exp.getvalue())
+
+    def test_verify_fails_closed_on_invalid_utf8_commit_body(self):
+        tree = "a" * 40
+        commit = "b" * 40
+        with patch("agent_provenance.cli._resolve_commit_oid", return_value=(commit, "")), patch(
+            "agent_provenance.cli.subprocess.run",
+            return_value=subprocess.CompletedProcess(["git", "log"], 0, stdout=tree.encode() + b"\x00\x00\xff\xfe", stderr=b""),
+        ), patch("sys.stderr", new_callable=io.StringIO) as err:
+            rc = main(["verify", "-c", commit, "--allow-insecure-sim"])
+        self.assertEqual(rc, 1)
+        self.assertIn("not valid UTF-8", err.getvalue())
+
+    def test_sign_rejects_trailer_injection_in_env(self):
+        tree = "a" * 40
+        with patch.dict(os.environ, {"COMMIT_AGENT": "evil\nAttestation-Tree: " + ("b" * 40)}, clear=False):
+            signer = ProvenanceSigner(allow_insecure_sim=True)
+            with self.assertRaises(SigningError):
+                signer.sign_commit_message("feat: test", tree_sha=tree, parents=[])
+
+    def test_commit_bound_digest_supports_sha256_oids_and_rejects_invalid(self):
+        agent = AgentIdentity(agent_id="agy", runtime="cli", model_name="m")
+        sha256_tree = "0123456789abcdef" * 4
+        sha256_parent = "fedcba9876543210" * 4
+        self.assertTrue(is_valid_git_oid(sha256_tree))
+        self.assertFalse(is_valid_git_oid("HEAD"))
+        self.assertFalse(is_valid_git_oid("A" * 40))
+
+        digest = commit_bound_digest(tree_sha=sha256_tree, parents=[sha256_parent], agent=agent, timestamp=1730000000)
+        self.assertEqual(len(digest), 64)
+        signer = ProvenanceSigner(allow_insecure_sim=True)
+        att = CommitAttestation(
+            commit_sha="HEAD",
+            repo="r",
+            author="a",
+            agent=agent,
+            timestamp=1730000000,
+            tree_sha=sha256_tree,
+            parents=[sha256_parent],
+        )
+        att.signature = signer.sign_digest(att.payload_digest())
+        res = verify_commit_attestation(
+            f"feat: sha256 repo\n\n{att.to_trailers()}\n",
+            tree_sha=sha256_tree,
+            parents=[sha256_parent],
+            allow_insecure_sim=True,
+        )
+        self.assertTrue(res.ok, res.reason)
+
+    def test_cli_sign_fails_closed_outside_git_repo_without_explicit_context(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            msg = tmp / "COMMIT_EDITMSG"
+            msg.write_text("feat: outside git\n", encoding="utf-8")
+            with patch("sys.stderr", new_callable=io.StringIO):
+                rc = main(["sign", "--repo", str(tmp), "--allow-insecure-sim", str(msg)])
+            self.assertEqual(rc, 1)
+
+            # Succeeds when explicit tree + --no-parents are supplied.
+            rc2 = main(
+                [
+                    "sign",
+                    "--tree",
+                    "1" * 40,
+                    "--no-parents",
+                    "--allow-insecure-sim",
+                    str(msg),
+                ]
+            )
+            self.assertEqual(rc2, 0)
+            self.assertIn("Attestation-Tree: " + ("1" * 40), msg.read_text(encoding="utf-8"))
 
     def test_signer_fails_closed_without_key(self):
         signer = ProvenanceSigner()
@@ -222,19 +588,22 @@ class TestSignerAndCLI(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             msg_path = Path(tmpdir) / "COMMIT_EDITMSG"
             msg_path.write_text("fix: fix a critical bug\n", encoding="utf-8")
-            code = main(["sign", str(msg_path)])
+            code = main(["sign", "--tree", "a" * 40, "--no-parents", str(msg_path)])
             self.assertEqual(code, 1)
 
     def test_cli_sign_file_explicit_sim(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             msg_path = Path(tmpdir) / "COMMIT_EDITMSG"
             msg_path.write_text("fix: fix a critical bug\n", encoding="utf-8")
-            code = main(["sign", "--allow-insecure-sim", str(msg_path)])
+            code = main(["sign", "--tree", "a" * 40, "--no-parents", "--allow-insecure-sim", str(msg_path)])
             self.assertEqual(code, 0)
 
             content = msg_path.read_text(encoding="utf-8")
             self.assertIn("Agent-Identity:", content)
             self.assertIn("Attestation-Digest:", content)
+            self.assertIn("Attestation-Version: 2", content)
+            self.assertIn("Attestation-Tree: " + ("a" * 40), content)
+            self.assertIn("Attestation-Parents: none", content)
 
 
 if __name__ == "__main__":

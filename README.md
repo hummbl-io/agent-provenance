@@ -11,13 +11,15 @@ OpenSSH, and export an in-toto statement.
 
 | Command | Result |
 | --- | --- |
-| `sign` | Updates a commit message file with agent fields, a digest and an SSH signature over that digest. |
-| `verify` | Checks the signature over the digest recorded in the message using the supplied signer policy and principal. |
+| `sign` | Binds agent metadata and a timestamp to the staged Git tree (`git write-tree`) and parent commit(s), computes a commit-bound v2 SHA-256 digest, and appends an OpenSSH signature over that digest. Pass `--amend` when amending a commit so `HEAD`'s parent(s) are bound. |
+| `verify` | Reads the commit's Git tree (`%T`) and parent commit(s) (`%P`), checks `Attestation-Version: 2`, `Attestation-Tree`, and `Attestation-Parents`, recomputes the digest from actual Git metadata and trailers, and verifies the SSH signature over that recomputed digest. Fails closed on tree/parent mismatch, tampered metadata, duplicate provenance trailers, or legacy unbound trailers. |
 | `export` | Produces unsigned JSON from commit metadata. It can run independently of verification. |
 
-Treat the displayed agent fields as reported metadata. Verification does
-not reconstruct the digest from the commit contents or authenticate the
-Git commit itself. Use Git's own commit signing and verification separately.
+Commit-bound verification prevents cross-commit trailer replay (different tree
+or parent lineage) and tampering with verified agent metadata trailers. It does
+not authenticate Git's commit author/committer headers or free-form commit
+prose outside the provenance trailers. Use Git's own commit signing and
+verification separately when full commit-object authentication is required.
 
 Keep the colon-separated trailers together in the final paragraph of the
 commit body, separated from prose by a blank line. The reader accepts both

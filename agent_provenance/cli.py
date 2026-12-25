@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
+from typing import Optional
 
 from agent_provenance import __version__
 from agent_provenance.attestation import (
@@ -14,24 +16,76 @@ from agent_provenance.attestation import (
     CommitAttestation,
     build_in_toto_statement,
     extract_trailers,
-    verify_attestation_signature,
+    is_valid_git_oid,
+    verify_commit_attestation,
 )
-from agent_provenance.signer import ProvenanceSigner, SigningError
+from agent_provenance.signer import ProvenanceSigner, SigningError, resolve_git_commit_context
+
+_CANONICAL_UINT_RE = re.compile(r"^(?:0|[1-9][0-9]*)$")
+
+
+def _git_cmd(repo: Optional[str], *args: str) -> list[str]:
+    cmd = ["git"]
+    if repo:
+        cmd.extend(["-C", repo])
+    cmd.extend(args)
+    return cmd
+
+
+def _resolve_commit_oid(commit: str, repo: Optional[str] = None) -> tuple[Optional[str], str]:
+    """Resolve a commit ref safely without allowing Git option injection."""
+    if not commit or commit.startswith("-"):
+        return None, f"Invalid commit reference: {commit!r}"
+    try:
+        proc = subprocess.run(
+            _git_cmd(repo, "rev-parse", "--verify", "--end-of-options", f"{commit}^{{commit}}"),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+    except OSError as exc:
+        return None, f"git unavailable: {exc}"
+    if proc.returncode != 0:
+        return None, proc.stderr.strip() or f"unknown commit {commit!r}"
+    oid = proc.stdout.strip()
+    if not is_valid_git_oid(oid):
+        return None, f"resolved non-OID commit value: {oid!r}"
+    return oid, ""
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="agent-provenance",
-        description="Sign agent provenance digests in Git trailers and export in-toto statements.",
+        description="Sign commit-bound agent provenance digests in Git trailers and export in-toto statements.",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
 
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     # Subcommand: sign
-    sign_p = subparsers.add_parser("sign", help="Sign commit message file with agent trailers")
+    sign_p = subparsers.add_parser("sign", help="Sign commit message file with commit-bound agent trailers")
     sign_p.add_argument("message_file", help="Path to commit message file (e.g. .git/COMMIT_EDITMSG)")
     sign_p.add_argument("--key", help="Path to private SSH signing key")
+    sign_p.add_argument("--repo", help="Path to Git repository (default: current directory)")
+    sign_p.add_argument("--tree", help="Explicit Git tree OID to bind (default: git write-tree)")
+    sign_p.add_argument(
+        "--parent",
+        action="append",
+        dest="parents",
+        help="Explicit parent commit OID to bind (repeatable)",
+    )
+    sign_p.add_argument(
+        "--no-parents",
+        action="store_true",
+        help="Explicitly bind zero parents (root commit)",
+    )
+    sign_p.add_argument(
+        "--amend",
+        action="store_true",
+        help="Bind HEAD's parent(s) instead of HEAD (use when amending a commit)",
+    )
     sign_p.add_argument(
         "--allow-insecure-sim",
         action="store_true",
@@ -39,8 +93,9 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     # Subcommand: verify
-    verify_p = subparsers.add_parser("verify", help="Check the signature over the recorded digest")
+    verify_p = subparsers.add_parser("verify", help="Verify commit-bound provenance digest and signature")
     verify_p.add_argument("-c", "--commit", default="HEAD", help="Commit ref to inspect (default: HEAD)")
+    verify_p.add_argument("--repo", help="Path to Git repository (default: current directory)")
     verify_p.add_argument("--allowed-signers", help="Path to an OpenSSH allowed_signers file or inline public key")
     verify_p.add_argument("--principal", default="git", help="Expected signer principal (default: git)")
     verify_p.add_argument(
@@ -52,6 +107,7 @@ def main(argv: list[str] | None = None) -> int:
     # Subcommand: export
     export_p = subparsers.add_parser("export", help="Export an unsigned in-toto statement from commit metadata")
     export_p.add_argument("-c", "--commit", default="HEAD", help="Commit ref to inspect (default: HEAD)")
+    export_p.add_argument("--repo", help="Path to Git repository (default: current directory)")
 
     args = parser.parse_args(argv)
 
@@ -61,85 +117,167 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Error: Commit message file not found: {msg_path}", file=sys.stderr)
             return 1
 
-        raw_msg = msg_path.read_text(encoding="utf-8")
-        signer = ProvenanceSigner(key_path=args.key, allow_insecure_sim=args.allow_insecure_sim)
+        if args.parents and args.no_parents:
+            print("Error: --parent and --no-parents cannot be used together", file=sys.stderr)
+            return 1
+        if args.amend and (args.parents or args.no_parents):
+            print("Error: --amend cannot be combined with --parent or --no-parents", file=sys.stderr)
+            return 1
+
+        explicit_parents = args.parents is not None or args.no_parents
         try:
-            signed_msg = signer.sign_commit_message(raw_msg)
+            if args.tree is not None and explicit_parents:
+                tree_sha = args.tree
+                parents = [] if args.no_parents else list(args.parents)
+            else:
+                resolved_tree, resolved_parents = resolve_git_commit_context(
+                    repo_dir=args.repo,
+                    amend=args.amend,
+                )
+                tree_sha = args.tree if args.tree is not None else resolved_tree
+                if args.no_parents:
+                    parents = []
+                elif args.parents is not None:
+                    parents = list(args.parents)
+                else:
+                    parents = resolved_parents
+
+            raw_msg = msg_path.read_text(encoding="utf-8")
+            signer = ProvenanceSigner(key_path=args.key, allow_insecure_sim=args.allow_insecure_sim)
+            signed_msg = signer.sign_commit_message(raw_msg, tree_sha=tree_sha, parents=parents)
         except SigningError as exc:
             print(f"Error signing commit message: {exc}", file=sys.stderr)
             return 1
+
         msg_path.write_text(signed_msg, encoding="utf-8")
         print("[+] Agent provenance trailers appended.")
         return 0
 
     elif args.command == "verify":
-        # Request only the body so a subject cannot be read as a trailer.
-        proc = subprocess.run(
-            ["git", "log", "-1", "--format=%b", args.commit],
-            capture_output=True,
-            text=True,
-        )
-        if proc.returncode != 0:
-            print(f"Error reading commit {args.commit}: {proc.stderr}", file=sys.stderr)
+        commit_oid, err = _resolve_commit_oid(args.commit, repo=args.repo)
+        if commit_oid is None:
+            print(f"Error reading commit {args.commit}: {err}", file=sys.stderr)
             return 1
 
-        trailers = extract_trailers(proc.stdout)
-        if not trailers.get("Agent-Identity"):
-            print(f"[-] No Agent-Identity trailer found on commit {args.commit}", file=sys.stderr)
-            return 2
+        # Request tree, parents, and body only so a subject cannot be read as a trailer.
+        try:
+            proc = subprocess.run(
+                _git_cmd(args.repo, "log", "-1", "--format=%T%x00%P%x00%b", commit_oid),
+                capture_output=True,
+                check=False,
+            )
+        except OSError as exc:
+            print(f"Error reading commit {args.commit}: git unavailable: {exc}", file=sys.stderr)
+            return 1
+        if proc.returncode != 0:
+            stderr = proc.stderr.decode("utf-8", errors="replace")
+            print(f"Error reading commit {args.commit}: {stderr}", file=sys.stderr)
+            return 1
+        try:
+            stdout_text = proc.stdout.decode("utf-8", errors="strict")
+        except UnicodeDecodeError as exc:
+            print(f"Error reading commit {args.commit}: commit message is not valid UTF-8 ({exc})", file=sys.stderr)
+            return 1
 
-        digest = trailers.get("Attestation-Digest", "")
-        sig = trailers.get("Attestation-Signature", "")
-        if not verify_attestation_signature(
-            digest,
-            sig,
+        parts = stdout_text.split("\x00", 2)
+        if len(parts) != 3:
+            print(f"Error reading commit {args.commit}: unexpected git log output format", file=sys.stderr)
+            return 1
+
+        tree_sha, parents_raw, body = parts[0].strip(), parts[1].strip(), parts[2]
+        parents = parents_raw.split() if parents_raw else []
+
+        result = verify_commit_attestation(
+            body,
+            tree_sha=tree_sha,
+            parents=parents,
             public_key=args.allowed_signers,
             principal=args.principal,
             allow_insecure_sim=args.allow_insecure_sim,
-        ):
-            print(f"[-] Invalid attestation signature on commit {args.commit}", file=sys.stderr)
-            return 3
+        )
+        if not result.ok:
+            print(f"[-] {result.reason} on commit {args.commit}", file=sys.stderr)
+            return result.exit_code
 
+        trailers = result.trailers
+        sig = trailers.get("Attestation-Signature", "")
         if sig.startswith("sim-sig:"):
             print("[!] Simulation only. No SSH signature was checked.")
         else:
-            print(f"[+] SSH signature verified for the recorded digest on {args.commit}.")
-        print(f"  * Digest:    {digest}")
-        print("Reported agent metadata")
+            print(f"[+] SSH signature verified for commit-bound digest on {args.commit}.")
+        print(f"  * Tree:      {tree_sha}")
+        print(f"  * Parents:   {' '.join(parents) if parents else 'none'}")
+        print(f"  * Digest:    {result.expected_digest}")
+        if sig.startswith("sim-sig:"):
+            print("Reported agent metadata (simulation only)")
+        else:
+            print("Verified agent metadata")
         print(f"  * Agent:     {trailers.get('Agent-Identity')}")
         print(f"  * Runtime:   {trailers.get('Agent-Runtime')}")
         print(f"  * Model:     {trailers.get('Agent-Model')}")
+        print(f"  * Tier:      {trailers.get('Agent-Tier')}")
+        if trailers.get("Agent-Session"):
+            print(f"  * Session:   {trailers.get('Agent-Session')}")
         return 0
 
     elif args.command == "export":
-        proc = subprocess.run(
-            ["git", "log", "-1", "--format=%H%x09%an%x09%ct%x09%b", args.commit],
-            capture_output=True,
-            text=True,
-        )
+        commit_oid, err = _resolve_commit_oid(args.commit, repo=args.repo)
+        if commit_oid is None:
+            print(f"Error: {err}", file=sys.stderr)
+            return 1
+
+        try:
+            proc = subprocess.run(
+                _git_cmd(args.repo, "log", "-1", "--format=%H%x00%T%x00%P%x00%an%x00%ct%x00%b", commit_oid),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+        except OSError as exc:
+            print(f"Error: git unavailable: {exc}", file=sys.stderr)
+            return 1
         if proc.returncode != 0:
             print(f"Error: {proc.stderr}", file=sys.stderr)
             return 1
 
-        parts = proc.stdout.split("\t", 3)
-        commit_sha = parts[0]
-        author = parts[1] if len(parts) > 1 else "unknown"
-        commit_ts = float(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0.0
-        msg = parts[3] if len(parts) > 3 else ""
+        parts = proc.stdout.split("\x00", 5)
+        if len(parts) < 6:
+            print("Error: unexpected git log output format", file=sys.stderr)
+            return 1
+
+        commit_sha = parts[0].strip()
+        tree_sha = parts[1].strip()
+        parents = parts[2].strip().split() if parts[2].strip() else []
+        author = parts[3] or "unknown"
+        commit_ts = float(parts[4]) if parts[4].isdigit() else 0.0
+        msg = parts[5]
 
         trailers = extract_trailers(msg)
         agent = AgentIdentity(
             agent_id=trailers.get("Agent-Identity", "unknown-agent"),
             runtime=trailers.get("Agent-Runtime", "cli"),
             model_name=trailers.get("Agent-Model", "default"),
+            tier=trailers.get("Agent-Tier", "standard"),
+            session_id=trailers.get("Agent-Session") or None,
+        )
+        raw_att_ts = trailers.get("Attestation-Timestamp", "")
+        att_ts = float(int(raw_att_ts)) if _CANONICAL_UINT_RE.fullmatch(raw_att_ts) else commit_ts
+        use_commit_bound = (
+            trailers.get("Attestation-Version") == "2"
+            and is_valid_git_oid(tree_sha)
+            and all(is_valid_git_oid(parent) for parent in parents)
         )
         att = CommitAttestation(
             commit_sha=commit_sha,
             repo="current-repo",
             author=author,
             agent=agent,
-            timestamp=commit_ts,
+            timestamp=att_ts,
             signature=trailers.get("Attestation-Signature", ""),
+            tree_sha=tree_sha if use_commit_bound else None,
+            parents=parents if use_commit_bound else None,
         )
         statement = build_in_toto_statement(att)
         print(json.dumps(statement, indent=2))
