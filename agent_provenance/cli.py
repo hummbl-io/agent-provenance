@@ -32,6 +32,7 @@ from agent_provenance.signer import (
 )
 
 _CANONICAL_UINT_RE = re.compile(r"^(?:0|[1-9][0-9]*)$")
+_AGENT_TRAILER_KEYS = ("Agent-Identity", "Agent-Runtime", "Agent-Model", "Agent-Tier")
 
 
 def _parse_statement_timestamp(raw_att_ts: str, fallback_ts: float) -> tuple[float, bool]:
@@ -329,6 +330,7 @@ def main(argv: list[str] | None = None) -> int:
                 use_commit_bound
                 and not duplicate_trailers
                 and raw_ts_valid
+                and all(key in trailers for key in _AGENT_TRAILER_KEYS)
                 and is_valid_git_oid(recorded_tree)
                 and hmac.compare_digest(recorded_tree, tree_sha)
                 and recorded_parents.isascii()

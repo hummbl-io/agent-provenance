@@ -125,15 +125,22 @@ def resolve_git_parents(
         # Detect shallow/graft boundaries where `git commit --amend` would drop
         # HEAD's recorded commit-object parents and produce a different lineage.
         rev_list = _run_git(["rev-list", "--parents", "-n", "1", head_sha], repo_dir=repo_dir)
-        if rev_list.returncode == 0:
-            tokens = rev_list.stdout.strip().split()
-            visible_parents = tokens[1:] if tokens and tokens[0] == head_sha else None
-            if visible_parents is not None and visible_parents != parents:
-                raise SigningError(
-                    f"Cannot bind --amend parents for shallow or grafted boundary commit {head_sha}: "
-                    "git commit --amend would drop commit-object parent(s). "
-                    "Deepen the checkout (e.g. git fetch --deepen=1) or pass explicit --parent / --no-parents."
-                )
+        if rev_list.returncode != 0:
+            stderr = rev_list.stderr.strip() or f"rev-list failed for {head_sha}"
+            raise SigningError(f"Cannot verify --amend parent boundary (fail-closed): {stderr}")
+        tokens = rev_list.stdout.strip().split()
+        visible_parents = tokens[1:] if tokens and tokens[0] == head_sha else None
+        if visible_parents is None:
+            raise SigningError(
+                f"Cannot verify --amend parent boundary for {head_sha}: "
+                "unexpected rev-list output (fail-closed)"
+            )
+        if visible_parents != parents:
+            raise SigningError(
+                f"Cannot bind --amend parents for shallow or grafted boundary commit {head_sha}: "
+                "git commit --amend would drop commit-object parent(s). "
+                "Deepen the checkout (e.g. git fetch --deepen=1) or pass explicit --parent / --no-parents."
+            )
         return parents
 
     head_proc = _run_git(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], repo_dir=repo_dir)
