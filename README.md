@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/hummbl-io/agent-provenance/actions/workflows/ci.yml/badge.svg)](https://github.com/hummbl-io/agent-provenance/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
-[![Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT_OR_Apache--2.0-blue.svg)](LICENSE)
 
 Record agent metadata in Git commit trailers, sign a provenance digest with
 OpenSSH, and export an in-toto statement.
@@ -88,4 +88,4 @@ commit messages.
 
 ## License
 
-[Apache-2.0](LICENSE)
+Dual-licensed under MIT OR Apache-2.0. See [LICENSE](LICENSE), [LICENSE-MIT](LICENSE-MIT) and [LICENSE-APACHE](LICENSE-APACHE).
