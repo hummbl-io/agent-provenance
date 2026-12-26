@@ -194,6 +194,7 @@ def build_in_toto_statement(
     *,
     recorded_digest: Optional[str] = None,
     digest_matches_recorded: Optional[bool] = None,
+    computed_digest: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Generate an in-toto v1 statement with SLSA provenance v1 predicate.
 
@@ -203,7 +204,7 @@ def build_in_toto_statement(
     digests, tree/parent bindings, and recorded-vs-computed consistency live in
     ``predicate.buildDefinition.internalParameters``.
     """
-    digest = attestation.payload_digest()
+    digest = computed_digest if computed_digest is not None else attestation.payload_digest()
     subject_digest: Dict[str, str] = {"gitCommit": attestation.commit_sha}
     internal_params: Dict[str, Any] = {
         "host": socket.gethostname(),

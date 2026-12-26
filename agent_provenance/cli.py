@@ -19,6 +19,7 @@ from agent_provenance.attestation import (
     CommitAttestation,
     _parse_terminal_trailers,
     build_in_toto_statement,
+    commit_bound_digest,
     extract_trailers,
     is_valid_git_oid,
     verify_commit_attestation,
@@ -35,29 +36,38 @@ _CANONICAL_UINT_RE = re.compile(r"^(?:0|[1-9][0-9]*)$")
 _AGENT_TRAILER_KEYS = ("Agent-Identity", "Agent-Runtime", "Agent-Model", "Agent-Tier")
 
 
-def _parse_statement_timestamp(raw_att_ts: str, fallback_ts: float) -> tuple[float, bool]:
+def _parse_statement_timestamp(raw_att_ts: str, fallback_ts: float) -> tuple[float, Optional[int]]:
     """Parse an attestation timestamp safely for in-toto export.
 
-    Returns ``(timestamp, matched_raw)`` where ``matched_raw`` is ``True`` only
-    when ``raw_att_ts`` is a canonical non-negative integer that converts to a
-    finite, ``gmtime``-valid ``float`` without precision loss.
+    Returns ``(statement_ts, canonical_int)`` where:
+    - ``statement_ts`` is a finite, ``gmtime``-valid ``float`` suitable for
+      RFC3339 ``startedOn`` formatting (falling back to ``fallback_ts`` or ``0.0``).
+    - ``canonical_int`` is the exact parsed non-negative integer when
+      ``raw_att_ts`` matches ``_CANONICAL_UINT_RE`` within Python's int-string
+      digit limit (preserving exact integer digest parity with ``verify`` even
+      above ``2**53`` or ``gmtime`` range), or ``None`` otherwise.
     """
+    canonical_int: Optional[int] = None
     if _CANONICAL_UINT_RE.fullmatch(raw_att_ts):
         try:
-            parsed_int = int(raw_att_ts)
-            candidate = float(parsed_int)
-            if math.isfinite(candidate) and int(candidate) == parsed_int:
+            canonical_int = int(raw_att_ts)
+        except ValueError:
+            canonical_int = None
+    if canonical_int is not None:
+        try:
+            candidate = float(canonical_int)
+            if math.isfinite(candidate) and int(candidate) == canonical_int:
                 time.gmtime(candidate)
-                return candidate, True
+                return candidate, canonical_int
         except (ValueError, OverflowError, OSError):
             pass
     try:
         if math.isfinite(fallback_ts):
             time.gmtime(fallback_ts)
-            return fallback_ts, False
+            return fallback_ts, canonical_int
     except (ValueError, OverflowError, OSError):
         pass
-    return 0.0, False
+    return 0.0, canonical_int
 
 
 def _safe_statement_timestamp(raw_att_ts: str, fallback_ts: float) -> float:
@@ -283,11 +293,17 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Error: {stderr}", file=sys.stderr)
             return 1
 
-        stdout = (
-            proc.stdout.decode("utf-8", errors="replace")
-            if isinstance(proc.stdout, bytes)
-            else proc.stdout
-        )
+        if isinstance(proc.stdout, bytes):
+            try:
+                stdout = proc.stdout.decode("utf-8", errors="strict")
+            except UnicodeDecodeError as exc:
+                print(
+                    f"Error: commit message is not valid UTF-8 ({exc})",
+                    file=sys.stderr,
+                )
+                return 1
+        else:
+            stdout = proc.stdout
         parts = stdout.split("\x00", 3)
         if len(parts) < 4:
             print("Error: unexpected git log output format", file=sys.stderr)
@@ -310,7 +326,7 @@ def main(argv: list[str] | None = None) -> int:
             session_id=trailers.get("Agent-Session") or None,
         )
         raw_att_ts = trailers.get("Attestation-Timestamp", "")
-        att_ts, raw_ts_valid = _parse_statement_timestamp(raw_att_ts, commit_ts)
+        att_ts, canonical_att_ts = _parse_statement_timestamp(raw_att_ts, commit_ts)
         use_commit_bound = (
             trailers.get("Attestation-Version") == "2"
             and is_valid_git_oid(tree_sha)
@@ -329,15 +345,23 @@ def main(argv: list[str] | None = None) -> int:
         recorded_digest = trailers.get("Attestation-Digest")
         digest_matches_recorded: Optional[bool] = None
         try:
-            if recorded_digest is not None:
+            if use_commit_bound and canonical_att_ts is not None:
+                computed_digest = commit_bound_digest(
+                    tree_sha=tree_sha,
+                    parents=parents,
+                    agent=agent,
+                    timestamp=canonical_att_ts,
+                )
+            else:
                 computed_digest = att.payload_digest()
+            if recorded_digest is not None:
                 expected_parents_str = " ".join(parents) if parents else "none"
                 recorded_tree = trailers.get("Attestation-Tree", "")
                 recorded_parents = trailers.get("Attestation-Parents", "")
                 digest_matches_recorded = (
                     use_commit_bound
                     and not duplicate_trailers
-                    and raw_ts_valid
+                    and canonical_att_ts is not None
                     and all(key in trailers for key in _AGENT_TRAILER_KEYS)
                     and is_valid_git_oid(recorded_tree)
                     and hmac.compare_digest(recorded_tree, tree_sha)
@@ -350,6 +374,7 @@ def main(argv: list[str] | None = None) -> int:
                 att,
                 recorded_digest=recorded_digest,
                 digest_matches_recorded=digest_matches_recorded,
+                computed_digest=computed_digest,
             )
         except ValueError as exc:
             print(f"Error: {exc}", file=sys.stderr)

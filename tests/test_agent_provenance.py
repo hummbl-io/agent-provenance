@@ -1062,6 +1062,57 @@ class TestSignerAndCLI(unittest.TestCase):
 
         self.assertEqual(__version__, "0.2.0")
 
+    def test_export_rejects_invalid_utf8_bytes(self):
+        commit = "c" * 40
+        tree = "a" * 40
+        raw_out = commit.encode("ascii") + b"\x00alice\x001730000000\x00Agent-Identity: \xff\n"
+        with patch("agent_provenance.cli._resolve_commit_oid", return_value=(commit, "")), patch(
+            "agent_provenance.cli.read_git_commit_headers", return_value=(tree, [])
+        ), patch(
+            "agent_provenance.cli.subprocess.run",
+            return_value=subprocess.CompletedProcess(["git", "log"], 0, stdout=raw_out, stderr=b""),
+        ), patch("sys.stderr", new_callable=io.StringIO) as err:
+            rc = main(["export", "-c", commit])
+        self.assertEqual(rc, 1)
+        self.assertIn("not valid UTF-8", err.getvalue())
+
+    def test_export_preserves_exact_large_canonical_timestamp_for_digest_check(self):
+        commit = "c" * 40
+        tree = "a" * 40
+        large_ts = 9007199254740993  # > 2**53 (not exact as IEEE-754 float)
+        digest = commit_bound_digest(
+            tree_sha=tree,
+            parents=[],
+            agent=AgentIdentity(agent_id="agy", runtime="cli", model_name="m", tier="standard"),
+            timestamp=large_ts,
+        )
+        body = (
+            "Agent-Identity: agy\n"
+            "Agent-Runtime: cli\n"
+            "Agent-Model: m\n"
+            "Agent-Tier: standard\n"
+            "Attestation-Version: 2\n"
+            f"Attestation-Tree: {tree}\n"
+            "Attestation-Parents: none\n"
+            f"Attestation-Timestamp: {large_ts}\n"
+            f"Attestation-Digest: {digest}\n"
+        )
+        raw_out = f"{commit}\x00alice\x001730000000\x00{body}".encode("utf-8")
+        with patch("agent_provenance.cli._resolve_commit_oid", return_value=(commit, "")), patch(
+            "agent_provenance.cli.read_git_commit_headers", return_value=(tree, [])
+        ), patch(
+            "agent_provenance.cli.subprocess.run",
+            return_value=subprocess.CompletedProcess(["git", "log"], 0, stdout=raw_out, stderr=b""),
+        ), patch("sys.stdout", new_callable=io.StringIO) as out:
+            rc = main(["export", "-c", commit])
+        self.assertEqual(rc, 0)
+        stmt = json.loads(out.getvalue())
+        internal = stmt["predicate"]["buildDefinition"]["internalParameters"]
+        self.assertEqual(internal["timestamp"], 1730000000.0)
+        self.assertEqual(internal["attestationSha256"], digest)
+        self.assertEqual(internal["recordedAttestationSha256"], digest)
+        self.assertTrue(internal["digestMatchesRecorded"])
+
 
 if __name__ == "__main__":
     unittest.main()
