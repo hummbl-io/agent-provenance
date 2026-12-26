@@ -973,6 +973,95 @@ class TestSignerAndCLI(unittest.TestCase):
             self.assertEqual(internal["recordedAttestationSha256"], recorded_digest)
             self.assertFalse(internal["digestMatchesRecorded"])
 
+    @unittest.skipUnless(shutil.which("git"), "requires Git")
+    def test_export_rejects_control_characters_in_agent_trailer_without_traceback(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            repo = tmp / "repo"
+            repo.mkdir()
+            _run_git(repo, "init", "-b", "main")
+            (repo / "f.txt").write_text("hello\n", encoding="utf-8")
+            _run_git(repo, "add", "f.txt")
+            tree_oid = _run_git(repo, "write-tree").stdout.strip()
+            raw_msg = (
+                b"feat: cr control char in trailer\n\n"
+                b"Agent-Identity: agy\rext\n"
+                b"Agent-Runtime: cli\n"
+                b"Agent-Model: m\n"
+                b"Agent-Tier: standard\n"
+                b"Attestation-Version: 2\n"
+                + f"Attestation-Tree: {tree_oid}\n".encode("ascii")
+                + b"Attestation-Parents: none\n"
+                + b"Attestation-Timestamp: 1730000000\n"
+                + f"Attestation-Digest: {'0' * 64}\n".encode("ascii")
+            )
+            env = {
+                **os.environ,
+                "GIT_AUTHOR_NAME": "Test",
+                "GIT_AUTHOR_EMAIL": "test@example.com",
+                "GIT_COMMITTER_NAME": "Test",
+                "GIT_COMMITTER_EMAIL": "test@example.com",
+            }
+            proc = subprocess.run(
+                ["git", "-C", str(repo), "commit-tree", tree_oid],
+                input=raw_msg,
+                capture_output=True,
+                check=True,
+                env=env,
+            )
+            commit_oid = proc.stdout.decode("ascii").strip()
+
+            with patch("sys.stderr", new_callable=io.StringIO) as err:
+                rc = main(["export", "--repo", str(repo), "-c", commit_oid])
+            self.assertEqual(rc, 1)
+            self.assertIn("Error:", err.getvalue())
+            self.assertIn("control characters", err.getvalue())
+
+    @unittest.skipUnless(shutil.which("git"), "requires Git")
+    def test_export_marks_missing_agent_trailer_digest_mismatch(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            repo = tmp / "repo"
+            repo.mkdir()
+            _run_git(repo, "init", "-b", "main")
+            (repo / "f.txt").write_text("hello\n", encoding="utf-8")
+            _run_git(repo, "add", "f.txt")
+            tree_oid = _run_git(repo, "write-tree").stdout.strip()
+            ts = 1730000000
+            digest = commit_bound_digest(
+                tree_sha=tree_oid,
+                parents=[],
+                agent=AgentIdentity(agent_id="agy", runtime="cli", model_name="m", tier="standard"),
+                timestamp=ts,
+            )
+            msg = tmp / "msg.txt"
+            # Omit Agent-Tier even though digest was computed with default "standard".
+            msg.write_text(
+                "feat: missing tier trailer\n\n"
+                "Agent-Identity: agy\n"
+                "Agent-Runtime: cli\n"
+                "Agent-Model: m\n"
+                "Attestation-Version: 2\n"
+                f"Attestation-Tree: {tree_oid}\n"
+                "Attestation-Parents: none\n"
+                f"Attestation-Timestamp: {ts}\n"
+                f"Attestation-Digest: {digest}\n",
+                encoding="utf-8",
+            )
+            _run_git(repo, "commit", "-F", str(msg))
+
+            with patch("sys.stdout", new_callable=io.StringIO) as out:
+                rc = main(["export", "--repo", str(repo), "-c", "HEAD"])
+            self.assertEqual(rc, 0)
+            stmt = json.loads(out.getvalue())
+            internal = stmt["predicate"]["buildDefinition"]["internalParameters"]
+            self.assertFalse(internal["digestMatchesRecorded"])
+
+    def test_package_version_bumped_for_v2_schema(self):
+        from agent_provenance import __version__
+
+        self.assertEqual(__version__, "0.2.0")
+
 
 if __name__ == "__main__":
     unittest.main()

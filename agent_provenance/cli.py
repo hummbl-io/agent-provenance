@@ -269,19 +269,26 @@ def main(argv: list[str] | None = None) -> int:
             proc = subprocess.run(
                 _git_cmd(args.repo, "log", "-1", "--format=%H%x00%an%x00%ct%x00%b", commit_oid),
                 capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
                 check=False,
             )
         except OSError as exc:
             print(f"Error: git unavailable: {exc}", file=sys.stderr)
             return 1
         if proc.returncode != 0:
-            print(f"Error: {proc.stderr}", file=sys.stderr)
+            stderr = (
+                proc.stderr.decode("utf-8", errors="replace")
+                if isinstance(proc.stderr, bytes)
+                else proc.stderr
+            )
+            print(f"Error: {stderr}", file=sys.stderr)
             return 1
 
-        parts = proc.stdout.split("\x00", 3)
+        stdout = (
+            proc.stdout.decode("utf-8", errors="replace")
+            if isinstance(proc.stdout, bytes)
+            else proc.stdout
+        )
+        parts = stdout.split("\x00", 3)
         if len(parts) < 4:
             print("Error: unexpected git log output format", file=sys.stderr)
             return 1
@@ -321,28 +328,32 @@ def main(argv: list[str] | None = None) -> int:
         )
         recorded_digest = trailers.get("Attestation-Digest")
         digest_matches_recorded: Optional[bool] = None
-        if recorded_digest is not None:
-            computed_digest = att.payload_digest()
-            expected_parents_str = " ".join(parents) if parents else "none"
-            recorded_tree = trailers.get("Attestation-Tree", "")
-            recorded_parents = trailers.get("Attestation-Parents", "")
-            digest_matches_recorded = (
-                use_commit_bound
-                and not duplicate_trailers
-                and raw_ts_valid
-                and all(key in trailers for key in _AGENT_TRAILER_KEYS)
-                and is_valid_git_oid(recorded_tree)
-                and hmac.compare_digest(recorded_tree, tree_sha)
-                and recorded_parents.isascii()
-                and hmac.compare_digest(recorded_parents, expected_parents_str)
-                and recorded_digest.isascii()
-                and hmac.compare_digest(recorded_digest, computed_digest)
+        try:
+            if recorded_digest is not None:
+                computed_digest = att.payload_digest()
+                expected_parents_str = " ".join(parents) if parents else "none"
+                recorded_tree = trailers.get("Attestation-Tree", "")
+                recorded_parents = trailers.get("Attestation-Parents", "")
+                digest_matches_recorded = (
+                    use_commit_bound
+                    and not duplicate_trailers
+                    and raw_ts_valid
+                    and all(key in trailers for key in _AGENT_TRAILER_KEYS)
+                    and is_valid_git_oid(recorded_tree)
+                    and hmac.compare_digest(recorded_tree, tree_sha)
+                    and recorded_parents.isascii()
+                    and hmac.compare_digest(recorded_parents, expected_parents_str)
+                    and recorded_digest.isascii()
+                    and hmac.compare_digest(recorded_digest, computed_digest)
+                )
+            statement = build_in_toto_statement(
+                att,
+                recorded_digest=recorded_digest,
+                digest_matches_recorded=digest_matches_recorded,
             )
-        statement = build_in_toto_statement(
-            att,
-            recorded_digest=recorded_digest,
-            digest_matches_recorded=digest_matches_recorded,
-        )
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
         print(json.dumps(statement, indent=2))
         return 0
 

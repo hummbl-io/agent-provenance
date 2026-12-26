@@ -1,6 +1,6 @@
 """Sign commit-bound agent provenance digests in Git trailers and export in-toto statements."""
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 __all__ = [
     "__version__",
     "COMMIT_ATTESTATION_SCHEMA",
