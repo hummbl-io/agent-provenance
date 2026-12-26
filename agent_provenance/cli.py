@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hmac
 import json
 import math
 import re
@@ -16,6 +17,7 @@ from agent_provenance import __version__
 from agent_provenance.attestation import (
     AgentIdentity,
     CommitAttestation,
+    _parse_terminal_trailers,
     build_in_toto_statement,
     extract_trailers,
     is_valid_git_oid,
@@ -287,7 +289,7 @@ def main(argv: list[str] | None = None) -> int:
             commit_ts = 0.0
         msg = parts[3]
 
-        trailers = extract_trailers(msg)
+        trailers, duplicate_trailers = _parse_terminal_trailers(msg)
         agent = AgentIdentity(
             agent_id=trailers.get("Agent-Identity", "unknown-agent"),
             runtime=trailers.get("Agent-Runtime", "cli"),
@@ -312,7 +314,30 @@ def main(argv: list[str] | None = None) -> int:
             tree_sha=tree_sha if use_commit_bound else None,
             parents=parents if use_commit_bound else None,
         )
-        statement = build_in_toto_statement(att)
+        recorded_digest = trailers.get("Attestation-Digest")
+        digest_matches_recorded: Optional[bool] = None
+        if recorded_digest is not None:
+            computed_digest = att.payload_digest()
+            expected_parents_str = " ".join(parents) if parents else "none"
+            recorded_tree = trailers.get("Attestation-Tree", "")
+            recorded_parents = trailers.get("Attestation-Parents", "")
+            digest_matches_recorded = (
+                use_commit_bound
+                and not duplicate_trailers
+                and _CANONICAL_UINT_RE.fullmatch(raw_att_ts) is not None
+                and int(att_ts) == int(raw_att_ts)
+                and is_valid_git_oid(recorded_tree)
+                and hmac.compare_digest(recorded_tree, tree_sha)
+                and recorded_parents.isascii()
+                and hmac.compare_digest(recorded_parents, expected_parents_str)
+                and recorded_digest.isascii()
+                and hmac.compare_digest(recorded_digest, computed_digest)
+            )
+        statement = build_in_toto_statement(
+            att,
+            recorded_digest=recorded_digest,
+            digest_matches_recorded=digest_matches_recorded,
+        )
         print(json.dumps(statement, indent=2))
         return 0
 

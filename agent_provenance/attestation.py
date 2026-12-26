@@ -189,12 +189,35 @@ class CommitAttestation:
         return "\n".join(lines)
 
 
-def build_in_toto_statement(attestation: CommitAttestation) -> Dict[str, Any]:
-    """Generate an in-toto statement using the SLSA provenance v1 predicate type."""
+def build_in_toto_statement(
+    attestation: CommitAttestation,
+    *,
+    recorded_digest: Optional[str] = None,
+    digest_matches_recorded: Optional[bool] = None,
+) -> Dict[str, Any]:
+    """Generate an in-toto v1 statement with SLSA provenance v1 predicate.
+
+    Uses the in-toto DigestSet ``gitCommit`` key (valid for both 40-hex SHA-1
+    and 64-hex SHA-256 Git commit object IDs) for ``subject[0].digest`` so every
+    subject digest entry identifies the exact commit artifact. Attestation claim
+    digests, tree/parent bindings, and recorded-vs-computed consistency live in
+    ``predicate.buildDefinition.internalParameters``.
+    """
     digest = attestation.payload_digest()
-    subject_digest: Dict[str, str] = {"sha1": attestation.commit_sha, "attestationSha256": digest}
+    subject_digest: Dict[str, str] = {"gitCommit": attestation.commit_sha}
+    internal_params: Dict[str, Any] = {
+        "host": socket.gethostname(),
+        "timestamp": attestation.timestamp,
+        "attestationSha256": digest,
+    }
     if attestation.tree_sha is not None:
-        subject_digest["gitTree"] = attestation.tree_sha
+        internal_params["gitTree"] = attestation.tree_sha
+    if attestation.parents is not None:
+        internal_params["gitParents"] = list(attestation.parents)
+    if recorded_digest is not None:
+        internal_params["recordedAttestationSha256"] = recorded_digest
+    if digest_matches_recorded is not None:
+        internal_params["digestMatchesRecorded"] = digest_matches_recorded
     return {
         "_type": "https://in-toto.io/Statement/v1",
         "subject": [
@@ -211,10 +234,7 @@ def build_in_toto_statement(attestation: CommitAttestation) -> Dict[str, Any]:
                     "agent": asdict(attestation.agent),
                     "prompt_context_hash": attestation.prompt_context_hash,
                 },
-                "internalParameters": {
-                    "host": socket.gethostname(),
-                    "timestamp": attestation.timestamp,
-                },
+                "internalParameters": internal_params,
             },
             "runDetails": {
                 "builder": {

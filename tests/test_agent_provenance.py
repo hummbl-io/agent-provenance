@@ -163,8 +163,10 @@ class TestCommitAttestation(unittest.TestCase):
         self.assertEqual(stmt["_type"], "https://in-toto.io/Statement/v1")
         self.assertEqual(stmt["predicateType"], "https://slsa.dev/provenance/v1")
         self.assertEqual(stmt["subject"][0]["name"], "hummbl-dev/agent-provenance")
-        self.assertEqual(stmt["subject"][0]["digest"]["sha1"], "abcdef1234567890")
+        self.assertEqual(stmt["subject"][0]["digest"], {"gitCommit": "abcdef1234567890"})
         self.assertIn("buildDefinition", stmt["predicate"])
+        internal = stmt["predicate"]["buildDefinition"]["internalParameters"]
+        self.assertEqual(internal["attestationSha256"], self.attestation.payload_digest())
         self.assertEqual(stmt["predicate"]["runDetails"]["builder"]["id"], "https://hummbl.io/agents/test-agent")
 
     def test_signature_verification_fail_closed_defaults(self):
@@ -475,15 +477,20 @@ class TestSignerAndCLI(unittest.TestCase):
                 0,
             )
 
-            # 4. Export matches gitTree and Attestation-Digest
+            # 4. Export uses in-toto gitCommit subject digest and matches gitTree + Attestation-Digest
             with patch("sys.stdout", new_callable=io.StringIO) as exp_out:
                 self.assertEqual(main(["export", "--repo", str(repo), "-c", "HEAD"]), 0)
             stmt = json.loads(exp_out.getvalue())
+            actual_commit = _run_git(repo, "rev-parse", "HEAD").stdout.strip()
             actual_tree = _run_git(repo, "log", "-1", "--format=%T", "HEAD").stdout.strip()
             body = _run_git(repo, "log", "-1", "--format=%b", "HEAD").stdout
             trailers = extract_trailers(body)
-            self.assertEqual(stmt["subject"][0]["digest"]["gitTree"], actual_tree)
-            self.assertEqual(stmt["subject"][0]["digest"]["attestationSha256"], trailers["Attestation-Digest"])
+            self.assertEqual(stmt["subject"][0]["digest"], {"gitCommit": actual_commit})
+            internal = stmt["predicate"]["buildDefinition"]["internalParameters"]
+            self.assertEqual(internal["gitTree"], actual_tree)
+            self.assertEqual(internal["attestationSha256"], trailers["Attestation-Digest"])
+            self.assertEqual(internal["recordedAttestationSha256"], trailers["Attestation-Digest"])
+            self.assertTrue(internal["digestMatchesRecorded"])
 
     def test_verify_rejects_git_option_injection(self):
         with patch("sys.stderr", new_callable=io.StringIO) as err:
@@ -582,8 +589,11 @@ class TestSignerAndCLI(unittest.TestCase):
                 self.assertEqual(main(["export", "--repo", str(shallow), "-c", "HEAD"]), 0)
             shallow_stmt = json.loads(shallow_out.getvalue())
             self.assertEqual(
-                shallow_stmt["subject"][0]["digest"]["attestationSha256"],
-                full_stmt["subject"][0]["digest"]["attestationSha256"],
+                shallow_stmt["predicate"]["buildDefinition"]["internalParameters"]["attestationSha256"],
+                full_stmt["predicate"]["buildDefinition"]["internalParameters"]["attestationSha256"],
+            )
+            self.assertTrue(
+                shallow_stmt["predicate"]["buildDefinition"]["internalParameters"]["digestMatchesRecorded"]
             )
 
             # 3. sign --amend directly on the shallow boundary commit fails closed
@@ -727,6 +737,70 @@ class TestSignerAndCLI(unittest.TestCase):
         self.assertEqual(rc, 0)
         stmt = json.loads(out.getvalue())
         self.assertEqual(stmt["predicate"]["buildDefinition"]["internalParameters"]["timestamp"], 1730000000.0)
+
+    @unittest.skipUnless(shutil.which("ssh-keygen") and shutil.which("git"), "requires OpenSSH and Git")
+    def test_export_sha256_repo_uses_git_commit_digest_key(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            key, allowed = _init_ssh_key(tmp, principal="agent")
+            repo = tmp / "repo256"
+            repo.mkdir()
+            _run_git(repo, "init", "--object-format=sha256", "-b", "main")
+            (repo / "hello.txt").write_text("sha256 repo\n", encoding="utf-8")
+            _run_git(repo, "add", "hello.txt")
+
+            msg = tmp / "m.txt"
+            msg.write_text("feat: sha256 object format\n", encoding="utf-8")
+            self.assertEqual(main(["sign", "--repo", str(repo), "--key", str(key), str(msg)]), 0)
+            _run_git(repo, "commit", "-F", str(msg))
+            self.assertEqual(
+                main(["verify", "--repo", str(repo), "-c", "HEAD", "--allowed-signers", str(allowed), "--principal", "agent"]),
+                0,
+            )
+
+            with patch("sys.stdout", new_callable=io.StringIO) as exp_out:
+                self.assertEqual(main(["export", "--repo", str(repo), "-c", "HEAD"]), 0)
+            stmt = json.loads(exp_out.getvalue())
+            commit_oid = _run_git(repo, "rev-parse", "HEAD").stdout.strip()
+            tree_oid = _run_git(repo, "log", "-1", "--format=%T", "HEAD").stdout.strip()
+            self.assertEqual(len(commit_oid), 64)
+            self.assertEqual(stmt["subject"][0]["digest"], {"gitCommit": commit_oid})
+            self.assertNotIn("sha1", stmt["subject"][0]["digest"])
+            self.assertNotIn("attestationSha256", stmt["subject"][0]["digest"])
+            internal = stmt["predicate"]["buildDefinition"]["internalParameters"]
+            self.assertEqual(internal["gitTree"], tree_oid)
+            self.assertTrue(internal["digestMatchesRecorded"])
+
+    @unittest.skipUnless(shutil.which("ssh-keygen") and shutil.which("git"), "requires OpenSSH and Git")
+    def test_export_distinguishes_recorded_and_computed_digest_on_tampered_commit(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            key, allowed = _init_ssh_key(tmp, principal="agent")
+            repo = tmp / "repo"
+            repo.mkdir()
+            _run_git(repo, "init", "-b", "main")
+            (repo / "f.txt").write_text("content\n", encoding="utf-8")
+            _run_git(repo, "add", "f.txt")
+            msg = tmp / "m.txt"
+            msg.write_text("feat: original\n", encoding="utf-8")
+            with patch.dict(os.environ, {"COMMIT_AGENT": "legit-agent"}, clear=False):
+                self.assertEqual(main(["sign", "--repo", str(repo), "--key", str(key), str(msg)]), 0)
+            recorded_before = extract_trailers(msg.read_text(encoding="utf-8"))["Attestation-Digest"]
+            tampered = msg.read_text(encoding="utf-8").replace("Agent-Identity: legit-agent", "Agent-Identity: spoofed-agent")
+            msg.write_text(tampered, encoding="utf-8")
+            _run_git(repo, "commit", "-F", str(msg))
+
+            self.assertEqual(
+                main(["verify", "--repo", str(repo), "-c", "HEAD", "--allowed-signers", str(allowed), "--principal", "agent"]),
+                3,
+            )
+            with patch("sys.stdout", new_callable=io.StringIO) as exp_out:
+                self.assertEqual(main(["export", "--repo", str(repo), "-c", "HEAD"]), 0)
+            stmt = json.loads(exp_out.getvalue())
+            internal = stmt["predicate"]["buildDefinition"]["internalParameters"]
+            self.assertEqual(internal["recordedAttestationSha256"], recorded_before)
+            self.assertNotEqual(internal["attestationSha256"], recorded_before)
+            self.assertFalse(internal["digestMatchesRecorded"])
 
     def test_sign_rejects_trailer_injection_in_env(self):
         tree = "a" * 40
