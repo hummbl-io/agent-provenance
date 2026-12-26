@@ -900,6 +900,79 @@ class TestSignerAndCLI(unittest.TestCase):
             self.assertIn("Attestation-Tree: " + ("a" * 40), content)
             self.assertIn("Attestation-Parents: none", content)
 
+    @unittest.skipUnless(shutil.which("git"), "requires Git")
+    def test_cli_sign_explicit_tree_skips_write_tree_with_corrupt_index(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            repo = tmp / "repo"
+            repo.mkdir()
+            _run_git(repo, "init", "-b", "main")
+            (repo / "hello.txt").write_text("hello\n", encoding="utf-8")
+            _run_git(repo, "add", "hello.txt")
+            _run_git(repo, "commit", "-m", "init")
+            head_oid = _run_git(repo, "rev-parse", "HEAD").stdout.strip()
+            tree_oid = _run_git(repo, "log", "-1", "--format=%T", "HEAD").stdout.strip()
+
+            bad_index = tmp / "bad.index"
+            bad_index.write_bytes(b"corrupt")
+            msg_path = tmp / "COMMIT_EDITMSG"
+            msg_path.write_text("feat: explicit tree with corrupt index\n", encoding="utf-8")
+
+            with patch.dict(os.environ, {"GIT_INDEX_FILE": str(bad_index)}, clear=False):
+                rc = main(
+                    [
+                        "sign",
+                        "--repo",
+                        str(repo),
+                        "--tree",
+                        tree_oid,
+                        "--allow-insecure-sim",
+                        str(msg_path),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            signed_text = msg_path.read_text(encoding="utf-8")
+            self.assertIn(f"Attestation-Tree: {tree_oid}", signed_text)
+            self.assertIn(f"Attestation-Parents: {head_oid}", signed_text)
+
+    @unittest.skipUnless(shutil.which("git"), "requires Git")
+    def test_export_handles_5000_digit_attestation_timestamp_with_recorded_digest(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            repo = tmp / "repo"
+            repo.mkdir()
+            _run_git(repo, "init", "-b", "main")
+            (repo / "f.txt").write_text("hello\n", encoding="utf-8")
+            _run_git(repo, "add", "f.txt")
+            tree_oid = _run_git(repo, "write-tree").stdout.strip()
+            recorded_digest = "0" * 64
+            msg = tmp / "msg.txt"
+            msg.write_text(
+                "feat: huge timestamp\n\n"
+                "Agent-Identity: agy\n"
+                "Agent-Runtime: cli\n"
+                "Agent-Model: m\n"
+                "Agent-Tier: standard\n"
+                "Attestation-Version: 2\n"
+                f"Attestation-Tree: {tree_oid}\n"
+                "Attestation-Parents: none\n"
+                f"Attestation-Timestamp: {'9' * 5000}\n"
+                f"Attestation-Digest: {recorded_digest}\n"
+                "Attestation-Signature: sim-sig:deadbeef\n",
+                encoding="utf-8",
+            )
+            _run_git(repo, "commit", "-F", str(msg))
+            commit_ts = float(int(_run_git(repo, "log", "-1", "--format=%ct", "HEAD").stdout.strip()))
+
+            with patch("sys.stdout", new_callable=io.StringIO) as out:
+                rc = main(["export", "--repo", str(repo), "-c", "HEAD"])
+            self.assertEqual(rc, 0)
+            stmt = json.loads(out.getvalue())
+            internal = stmt["predicate"]["buildDefinition"]["internalParameters"]
+            self.assertEqual(internal["timestamp"], commit_ts)
+            self.assertEqual(internal["recordedAttestationSha256"], recorded_digest)
+            self.assertFalse(internal["digestMatchesRecorded"])
+
 
 if __name__ == "__main__":
     unittest.main()

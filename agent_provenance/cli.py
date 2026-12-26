@@ -27,29 +27,42 @@ from agent_provenance.signer import (
     ProvenanceSigner,
     SigningError,
     read_git_commit_headers,
-    resolve_git_commit_context,
+    resolve_git_parents,
+    resolve_git_tree,
 )
 
 _CANONICAL_UINT_RE = re.compile(r"^(?:0|[1-9][0-9]*)$")
 
 
-def _safe_statement_timestamp(raw_att_ts: str, fallback_ts: float) -> float:
-    """Parse an attestation timestamp safely for in-toto export, falling back on range errors."""
+def _parse_statement_timestamp(raw_att_ts: str, fallback_ts: float) -> tuple[float, bool]:
+    """Parse an attestation timestamp safely for in-toto export.
+
+    Returns ``(timestamp, matched_raw)`` where ``matched_raw`` is ``True`` only
+    when ``raw_att_ts`` is a canonical non-negative integer that converts to a
+    finite, ``gmtime``-valid ``float`` without precision loss.
+    """
     if _CANONICAL_UINT_RE.fullmatch(raw_att_ts):
         try:
-            candidate = float(int(raw_att_ts))
-            if math.isfinite(candidate):
+            parsed_int = int(raw_att_ts)
+            candidate = float(parsed_int)
+            if math.isfinite(candidate) and int(candidate) == parsed_int:
                 time.gmtime(candidate)
-                return candidate
+                return candidate, True
         except (ValueError, OverflowError, OSError):
             pass
     try:
         if math.isfinite(fallback_ts):
             time.gmtime(fallback_ts)
-            return fallback_ts
+            return fallback_ts, False
     except (ValueError, OverflowError, OSError):
         pass
-    return 0.0
+    return 0.0, False
+
+
+def _safe_statement_timestamp(raw_att_ts: str, fallback_ts: float) -> float:
+    """Parse an attestation timestamp safely for in-toto export, falling back on range errors."""
+    ts, _ = _parse_statement_timestamp(raw_att_ts, fallback_ts)
+    return ts
 
 
 def _git_cmd(repo: Optional[str], *args: str) -> list[str]:
@@ -152,23 +165,14 @@ def main(argv: list[str] | None = None) -> int:
             print("Error: --amend cannot be combined with --parent or --no-parents", file=sys.stderr)
             return 1
 
-        explicit_parents = args.parents is not None or args.no_parents
         try:
-            if args.tree is not None and explicit_parents:
-                tree_sha = args.tree
-                parents = [] if args.no_parents else list(args.parents)
+            tree_sha = args.tree if args.tree is not None else resolve_git_tree(repo_dir=args.repo)
+            if args.no_parents:
+                parents = []
+            elif args.parents is not None:
+                parents = list(args.parents)
             else:
-                resolved_tree, resolved_parents = resolve_git_commit_context(
-                    repo_dir=args.repo,
-                    amend=args.amend,
-                )
-                tree_sha = args.tree if args.tree is not None else resolved_tree
-                if args.no_parents:
-                    parents = []
-                elif args.parents is not None:
-                    parents = list(args.parents)
-                else:
-                    parents = resolved_parents
+                parents = resolve_git_parents(repo_dir=args.repo, amend=args.amend)
 
             raw_msg = msg_path.read_text(encoding="utf-8")
             signer = ProvenanceSigner(key_path=args.key, allow_insecure_sim=args.allow_insecure_sim)
@@ -298,7 +302,7 @@ def main(argv: list[str] | None = None) -> int:
             session_id=trailers.get("Agent-Session") or None,
         )
         raw_att_ts = trailers.get("Attestation-Timestamp", "")
-        att_ts = _safe_statement_timestamp(raw_att_ts, commit_ts)
+        att_ts, raw_ts_valid = _parse_statement_timestamp(raw_att_ts, commit_ts)
         use_commit_bound = (
             trailers.get("Attestation-Version") == "2"
             and is_valid_git_oid(tree_sha)
@@ -324,8 +328,7 @@ def main(argv: list[str] | None = None) -> int:
             digest_matches_recorded = (
                 use_commit_bound
                 and not duplicate_trailers
-                and _CANONICAL_UINT_RE.fullmatch(raw_att_ts) is not None
-                and int(att_ts) == int(raw_att_ts)
+                and raw_ts_valid
                 and is_valid_git_oid(recorded_tree)
                 and hmac.compare_digest(recorded_tree, tree_sha)
                 and recorded_parents.isascii()

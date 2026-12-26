@@ -84,20 +84,16 @@ def read_git_commit_headers(
     return tree_sha, parents
 
 
-def resolve_git_commit_context(
-    repo_dir: Optional[Path | str] = None,
-    *,
-    amend: bool = False,
-) -> tuple[str, List[str]]:
-    """Resolve the staged Git tree OID and parent commit OID(s) for the pending commit.
-
-    Fails closed with ``SigningError`` if Git context cannot be determined.
-    """
+def _ensure_git_repo(repo_dir: Optional[Path | str] = None) -> None:
     git_dir_proc = _run_git(["rev-parse", "--git-dir"], repo_dir=repo_dir)
     if git_dir_proc.returncode != 0:
         stderr = git_dir_proc.stderr.strip() or "not a git repository"
         raise SigningError(f"Failed to resolve Git repository: {stderr}")
 
+
+def resolve_git_tree(repo_dir: Optional[Path | str] = None) -> str:
+    """Resolve the staged Git tree OID via ``git write-tree`` (fail-closed)."""
+    _ensure_git_repo(repo_dir=repo_dir)
     tree_proc = _run_git(["write-tree"], repo_dir=repo_dir)
     if tree_proc.returncode != 0:
         stderr = tree_proc.stderr.strip() or "git write-tree failed"
@@ -105,6 +101,16 @@ def resolve_git_commit_context(
     tree_sha = tree_proc.stdout.strip()
     if not is_valid_git_oid(tree_sha):
         raise SigningError(f"git write-tree returned invalid tree OID: {tree_sha!r}")
+    return tree_sha
+
+
+def resolve_git_parents(
+    repo_dir: Optional[Path | str] = None,
+    *,
+    amend: bool = False,
+) -> List[str]:
+    """Resolve the ordered parent commit OID(s) for the pending commit (fail-closed)."""
+    _ensure_git_repo(repo_dir=repo_dir)
 
     if amend:
         head_proc = _run_git(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], repo_dir=repo_dir)
@@ -128,7 +134,7 @@ def resolve_git_commit_context(
                     "git commit --amend would drop commit-object parent(s). "
                     "Deepen the checkout (e.g. git fetch --deepen=1) or pass explicit --parent / --no-parents."
                 )
-        return tree_sha, parents
+        return parents
 
     head_proc = _run_git(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], repo_dir=repo_dir)
     if head_proc.returncode != 0:
@@ -136,7 +142,7 @@ def resolve_git_commit_context(
         sym_proc = _run_git(["symbolic-ref", "--quiet", "HEAD"], repo_dir=repo_dir)
         if sym_proc.returncode != 0:
             raise SigningError("Failed to resolve HEAD commit or unborn branch")
-        return tree_sha, []
+        return []
 
     head_sha = head_proc.stdout.strip()
     if not is_valid_git_oid(head_sha):
@@ -159,7 +165,22 @@ def resolve_git_commit_context(
                     raise SigningError(f"Invalid parent OID in MERGE_HEAD: {candidate!r}")
                 parents.append(candidate)
 
-    return tree_sha, parents
+    return parents
+
+
+def resolve_git_commit_context(
+    repo_dir: Optional[Path | str] = None,
+    *,
+    amend: bool = False,
+) -> tuple[str, List[str]]:
+    """Resolve the staged Git tree OID and parent commit OID(s) for the pending commit.
+
+    Fails closed with ``SigningError`` if Git context cannot be determined.
+    """
+    return (
+        resolve_git_tree(repo_dir=repo_dir),
+        resolve_git_parents(repo_dir=repo_dir, amend=amend),
+    )
 
 
 class ProvenanceSigner:
