@@ -60,27 +60,38 @@ def read_git_commit_headers(
         raise SigningError(f"Failed to read Git commit object {commit_oid}: {stderr}")
 
     header_block = proc.stdout.split(b"\n\n", 1)[0]
-    tree_sha: Optional[str] = None
+    header_lines = header_block.split(b"\n")
+    if not header_lines or not header_lines[0].startswith(b"tree "):
+        raise SigningError(f"Commit {commit_oid} is missing a leading tree header")
+
+    tree_candidate = header_lines[0][5:].decode("ascii", errors="replace")
+    if not is_valid_git_oid(tree_candidate):
+        raise SigningError(f"Commit {commit_oid} contains invalid tree OID: {tree_candidate!r}")
+    tree_sha = tree_candidate
+
+    # Git's parse_commit_buffer only recognizes contiguous ``parent <oid>``
+    # lines immediately following the leading ``tree <oid>`` header and before
+    # ``author``/``committer``/extra headers. Any ``parent`` or ``tree`` header
+    # appearing after that section is ignored by Git and rejected fail-closed
+    # here so crafted commits cannot forge lineage.
     parents: List[str] = []
-    for raw_line in header_block.split(b"\n"):
+    idx = 1
+    while idx < len(header_lines) and header_lines[idx].startswith(b"parent "):
+        candidate = header_lines[idx][7:].decode("ascii", errors="replace")
+        if not is_valid_git_oid(candidate) or len(candidate) != len(tree_sha):
+            raise SigningError(f"Commit {commit_oid} contains invalid parent OID: {candidate!r}")
+        parents.append(candidate)
+        idx += 1
+
+    for raw_line in header_lines[idx:]:
         if not raw_line or raw_line.startswith(b" "):
             # Skip continuation lines (e.g. gpgsig or mergetag headers).
             continue
         if raw_line.startswith(b"tree "):
-            if tree_sha is not None:
-                raise SigningError(f"Commit {commit_oid} contains duplicate tree header")
-            candidate = raw_line[5:].decode("ascii", errors="replace").strip()
-            if not is_valid_git_oid(candidate):
-                raise SigningError(f"Commit {commit_oid} contains invalid tree OID: {candidate!r}")
-            tree_sha = candidate
-        elif raw_line.startswith(b"parent "):
-            candidate = raw_line[7:].decode("ascii", errors="replace").strip()
-            if not is_valid_git_oid(candidate):
-                raise SigningError(f"Commit {commit_oid} contains invalid parent OID: {candidate!r}")
-            parents.append(candidate)
+            raise SigningError(f"Commit {commit_oid} contains duplicate tree header")
+        if raw_line.startswith(b"parent "):
+            raise SigningError(f"Commit {commit_oid} contains out-of-order parent header ignored by Git")
 
-    if tree_sha is None:
-        raise SigningError(f"Commit {commit_oid} is missing a tree header")
     return tree_sha, parents
 
 

@@ -23,7 +23,7 @@ from agent_provenance.attestation import (
     verify_commit_attestation,
 )
 from agent_provenance.cli import main
-from agent_provenance.signer import ProvenanceSigner, SigningError
+from agent_provenance.signer import ProvenanceSigner, SigningError, read_git_commit_headers
 
 
 def _run_git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -1112,6 +1112,68 @@ class TestSignerAndCLI(unittest.TestCase):
         self.assertEqual(internal["attestationSha256"], digest)
         self.assertEqual(internal["recordedAttestationSha256"], digest)
         self.assertTrue(internal["digestMatchesRecorded"])
+
+    def test_read_git_commit_headers_rejects_out_of_order_parent_after_author(self):
+        commit = "c" * 40
+        tree = "a" * 40
+        real_parent = "1" * 40
+        smuggled_parent = "2" * 40
+        crafted = (
+            f"tree {tree}\n"
+            f"parent {real_parent}\n"
+            "author Alice <alice@example.com> 1730000000 +0000\n"
+            "committer Alice <alice@example.com> 1730000000 +0000\n"
+            f"parent {smuggled_parent}\n\n"
+            "feat: crafted commit with trailing parent header\n"
+        ).encode("utf-8")
+        with patch(
+            "agent_provenance.signer.subprocess.run",
+            return_value=subprocess.CompletedProcess(["git", "cat-file"], 0, stdout=crafted, stderr=b""),
+        ):
+            with self.assertRaises(SigningError) as ctx:
+                read_git_commit_headers(commit)
+        self.assertIn("out-of-order parent header", str(ctx.exception))
+
+    def test_read_git_commit_headers_rejects_non_leading_tree_header(self):
+        commit = "c" * 40
+        tree = "a" * 40
+        parent = "1" * 40
+        crafted = (
+            f"parent {parent}\n"
+            f"tree {tree}\n"
+            "author Alice <alice@example.com> 1730000000 +0000\n"
+            "committer Alice <alice@example.com> 1730000000 +0000\n\n"
+            "feat: parent before tree\n"
+        ).encode("utf-8")
+        with patch(
+            "agent_provenance.signer.subprocess.run",
+            return_value=subprocess.CompletedProcess(["git", "cat-file"], 0, stdout=crafted, stderr=b""),
+        ):
+            with self.assertRaises(SigningError) as ctx:
+                read_git_commit_headers(commit)
+        self.assertIn("leading tree header", str(ctx.exception))
+
+    def test_read_git_commit_headers_allows_mergetag_continuation_parent_line(self):
+        commit = "c" * 40
+        tree = "a" * 40
+        real_parent = "1" * 40
+        fake_parent = "2" * 40
+        raw = (
+            f"tree {tree}\n"
+            f"parent {real_parent}\n"
+            "author Alice <alice@example.com> 1730000000 +0000\n"
+            "committer Alice <alice@example.com> 1730000000 +0000\n"
+            "mergetag object 3333333333333333333333333333333333333333\n"
+            f" parent {fake_parent}\n\n"
+            "Merge tag with continuation line\n"
+        ).encode("utf-8")
+        with patch(
+            "agent_provenance.signer.subprocess.run",
+            return_value=subprocess.CompletedProcess(["git", "cat-file"], 0, stdout=raw, stderr=b""),
+        ):
+            got_tree, got_parents = read_git_commit_headers(commit)
+        self.assertEqual(got_tree, tree)
+        self.assertEqual(got_parents, [real_parent])
 
 
 if __name__ == "__main__":
